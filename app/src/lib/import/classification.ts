@@ -736,7 +736,8 @@ export async function classifyImportRowsInternal(
       const { data: dbBalances } = await supabase
         .from("customer_opening_balances")
         .select("customer_id, as_on_date")
-        .eq("business_id", businessId);
+        .eq("business_id", businessId)
+        .is("deleted_at", null);
 
       const dbBalSet = new Set<string>();
       (dbBalances || []).forEach((b: any) => {

@@ -61,6 +61,37 @@ export interface CustomerOpeningBalanceHistoryItem {
   corrected_by_name: string;
   corrected_by_email: string | null;
   created_at: string;
+  action_type?: "CORRECTION" | "SOFT_DELETE";
+}
+
+export interface DeleteOpeningBalancePreview {
+  opening_balance_id: string;
+  customer_id: string;
+  customer_name: string;
+  customer_company: string | null;
+  opening_amount: number;
+  opening_balance_type: CustomerBalanceType;
+  as_on_date: string;
+  initial_amount: number;
+  initial_balance_type: CustomerBalanceType;
+  is_corrected: boolean;
+  history_count: number;
+  before_balance: number;
+  before_due: number;
+  before_advance: number;
+  before_balance_type: "RECEIVABLE" | "PAYABLE" | "NONE";
+  after_balance: number;
+  after_due: number;
+  after_advance: number;
+  after_balance_type: "RECEIVABLE" | "PAYABLE" | "NONE";
+  net_change: number;
+  correction_offset_required: boolean;
+  correction_offset_amount: number;
+  correction_offset_type: "DEBIT" | "CREDIT" | "NONE";
+  business_before_due: number;
+  business_after_due: number;
+  business_before_advance: number;
+  business_after_advance: number;
 }
 
 export interface CustomerPeriodBalanceStatement {

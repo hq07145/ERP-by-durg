@@ -1494,7 +1494,8 @@ async function processModuleImportRows(
       const { data: existingBalances, error: balFetchErr } = await supabase
         .from("customer_opening_balances")
         .select("customer_id, as_on_date")
-        .eq("business_id", businessId);
+        .eq("business_id", businessId)
+        .is("deleted_at", null);
 
       if (balFetchErr) {
         throw new Error("Failed to load existing opening balances for validation: " + balFetchErr.message);

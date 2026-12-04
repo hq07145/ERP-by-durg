@@ -1,11 +1,13 @@
 import "server-only";
 
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { clampAsOfDateToTodayIST } from "@/lib/financials/service";
 import type {
   CustomerOpeningBalance,
   CustomerBalanceType,
   SetCustomerOpeningBalanceInput,
   CustomerPeriodBalanceStatement,
+  DeleteOpeningBalancePreview,
 } from "@/types/customer-opening-balance";
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -97,7 +99,8 @@ export async function getCustomerOpeningBalance(
       customer:customers(name, company_name)
     `)
     .eq("business_id", businessId)
-    .eq("customer_id", customerId);
+    .eq("customer_id", customerId)
+    .is("deleted_at", null);
 
   if (asOnDate && DATE_REGEX.test(asOnDate)) {
     query = query.eq("as_on_date", asOnDate);
@@ -154,13 +157,14 @@ export async function setCustomerOpeningBalance(
     return { success: false, error: "Customer not found in this business." };
   }
 
-  // 2. Check if a record already exists for this customer and as-on date
+  // 2. Check if an active record already exists for this customer and as-on date
   const { data: existing, error: existErr } = await supabase
     .from("customer_opening_balances")
     .select("id, amount, balance_type, as_on_date, notes")
     .eq("business_id", businessId)
     .eq("customer_id", customerId)
     .eq("as_on_date", asOnDate)
+    .is("deleted_at", null)
     .maybeSingle();
 
   if (existErr) {
@@ -236,30 +240,70 @@ export async function setCustomerOpeningBalance(
 }
 
 /**
- * Deletes a customer's opening balance record for a specific as-on date.
+ * Previews customer and business before/after balances prior to soft-deleting an opening balance.
+ */
+export async function previewDeleteCustomerOpeningBalance(
+  supabase: SupabaseClient,
+  businessId: string,
+  openingBalanceId: string
+): Promise<{ success: boolean; data?: DeleteOpeningBalancePreview; error?: string }> {
+  if (!UUID_REGEX.test(businessId) || !UUID_REGEX.test(openingBalanceId)) {
+    return { success: false, error: "Invalid opening balance ID." };
+  }
+
+  const { data, error } = await supabase.rpc("preview_delete_customer_opening_balance", {
+    p_business_id: businessId,
+    p_opening_balance_id: openingBalanceId,
+  });
+
+  if (error || !data) {
+    return { success: false, error: error?.message || "Failed to calculate deletion balance preview." };
+  }
+
+  return { success: true, data: data as DeleteOpeningBalancePreview };
+}
+
+/**
+ * Audited soft-deletion of a customer's opening balance record.
+ * Never performs a physical/cascade delete; preserves history and recalculates ledger atomically in PostgreSQL.
  */
 export async function deleteCustomerOpeningBalance(
   supabase: SupabaseClient,
   businessId: string,
-  customerId: string,
-  asOnDate: string
-): Promise<{ success: boolean; error?: string }> {
-  if (!UUID_REGEX.test(businessId) || !UUID_REGEX.test(customerId) || !DATE_REGEX.test(asOnDate)) {
+  openingBalanceId: string,
+  reason: string
+): Promise<{
+  success: boolean;
+  data?: {
+    opening_balance_id: string;
+    customer_id: string;
+    before_balance: number;
+    after_balance: number;
+    history_id: string;
+    ledger_entry_id: string | null;
+  };
+  error?: string;
+}> {
+  if (!UUID_REGEX.test(businessId) || !UUID_REGEX.test(openingBalanceId)) {
     return { success: false, error: "Invalid parameters for opening balance deletion." };
   }
 
-  const { error } = await supabase
-    .from("customer_opening_balances")
-    .delete()
-    .eq("business_id", businessId)
-    .eq("customer_id", customerId)
-    .eq("as_on_date", asOnDate);
-
-  if (error) {
-    return { success: false, error: error.message };
+  const cleanReason = (reason || "").trim();
+  if (cleanReason.length < 3 || cleanReason.length > 2000) {
+    return { success: false, error: "A deletion reason of 3 to 2000 characters is required." };
   }
 
-  return { success: true };
+  const { data, error } = await supabase.rpc("soft_delete_customer_opening_balance", {
+    p_business_id: businessId,
+    p_opening_balance_id: openingBalanceId,
+    p_reason: cleanReason,
+  });
+
+  if (error || !data) {
+    return { success: false, error: error?.message || "Failed to delete opening balance record." };
+  }
+
+  return { success: true, data };
 }
 
 /**
@@ -273,7 +317,7 @@ export async function calculateCustomerBalanceAsOf(
   customerId: string,
   asOfDate?: string
 ): Promise<number> {
-  const targetDate = asOfDate && DATE_REGEX.test(asOfDate) ? asOfDate : new Date().toISOString().slice(0, 10);
+  const targetDate = clampAsOfDateToTodayIST(asOfDate);
 
   const { data, error } = await supabase.rpc("calculate_customer_balance_as_of", {
     p_business_id: businessId,
@@ -285,27 +329,32 @@ export async function calculateCustomerBalanceAsOf(
     return data;
   }
 
-  // Fallback calculation in Node if RPC is unavailable
-  const ob = await getCustomerOpeningBalance(supabase, businessId, customerId);
+  // Fallback calculation in Node if RPC is unavailable: permanent baseline + all ledger rows <= targetDate
+  const { data: ob } = await supabase
+    .from("customer_opening_balances")
+    .select("amount, balance_type, initial_amount, initial_balance_type")
+    .eq("business_id", businessId)
+    .eq("customer_id", customerId)
+    .is("deleted_at", null)
+    .order("as_on_date", { ascending: false })
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
   let base = 0;
-  let cutoff: string | null = null;
-  if (ob && ob.as_on_date <= targetDate) {
-    base = ob.balance_type === "RECEIVABLE" ? ob.amount : -ob.amount;
-    cutoff = ob.as_on_date;
+  if (ob) {
+    const baseAmt = Number(ob.initial_amount ?? ob.amount ?? 0);
+    const baseType = ob.initial_balance_type ?? ob.balance_type;
+    base = baseType === "RECEIVABLE" ? baseAmt : -baseAmt;
   }
 
-  let txQuery = supabase
+  const { data: txs } = await supabase
     .from("customer_ledger")
-    .select("debit, credit, entry_date")
+    .select("debit, credit")
     .eq("business_id", businessId)
     .eq("customer_id", customerId)
     .lte("entry_date", targetDate);
 
-  if (cutoff) {
-    txQuery = txQuery.gt("entry_date", cutoff);
-  }
-
-  const { data: txs } = await txQuery;
   let debits = 0;
   let credits = 0;
   for (const t of txs || []) {
@@ -313,7 +362,7 @@ export async function calculateCustomerBalanceAsOf(
     credits += Number(t.credit || 0);
   }
 
-  return base + debits - credits;
+  return Math.round((base + debits - credits) * 100) / 100;
 }
 
 /**
