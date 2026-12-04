@@ -280,7 +280,7 @@ export default function CustomerDueReportPage() {
           <p className="mt-2 text-2xl font-bold tracking-tight text-slate-900">
             {pendingInvoices.length} <span className="text-sm font-normal text-slate-500">orders</span>
           </p>
-          <p className="mt-1 text-xs text-slate-500">Confirmed sales with pending dues</p>
+          <p className="mt-1 text-xs text-slate-500">Delivered invoices with pending dues</p>
         </div>
       </div>
 

@@ -768,12 +768,16 @@ export async function createDeliveryFromOrder(
   const deliveryId = data as string;
 
   // Ensure delivery status is set to READY (since all items are confirmed production-complete)
-  await supabase
+  const { error: readyErr } = await supabase
     .from("deliveries")
     .update({ status: "READY", updated_at: new Date().toISOString() })
     .eq("id", deliveryId)
     .eq("business_id", businessId)
     .eq("status", "NOT_READY");
+
+  if (readyErr) {
+    throw new Error(readyErr.message || "Failed to mark delivery as READY");
+  }
 
   // 6. Recalculate order delivery status using existing delivery-date service (Requirement 7)
   try {
@@ -824,7 +828,6 @@ export async function packDelivery(
     throw new Error(`Can only pack deliveries in READY status (current: ${delivery.status}).`);
   }
 
-  let rpcFailed = false;
   const { error: rpcErr } = await supabase.rpc("pack_delivery", {
     p_business_id: businessId,
     p_delivery_id: values.delivery_id,
@@ -832,38 +835,7 @@ export async function packDelivery(
   });
 
   if (rpcErr) {
-    console.warn("pack_delivery RPC error, falling back to direct update:", rpcErr.message);
-    rpcFailed = true;
-    const adminClient = createAdminSupabaseClient() || supabase;
-    const { error: directErr } = await adminClient
-      .from("deliveries")
-      .update({
-        status: "PACKED",
-        notes: values.notes || undefined,
-        updated_at: new Date().toISOString(),
-      })
-      .eq("id", values.delivery_id)
-      .eq("business_id", businessId)
-      .eq("status", "READY");
-
-    if (directErr) {
-      throw new Error(directErr.message || "Failed to pack delivery");
-    }
-
-    await adminClient.from("delivery_status_history").insert({
-      business_id: businessId,
-      delivery_id: values.delivery_id,
-      old_status: "READY",
-      new_status: "PACKED",
-      changed_by: context.user.id,
-      reason: values.notes || null,
-    });
-  } else if (values.notes) {
-    await supabase
-      .from("deliveries")
-      .update({ notes: values.notes, updated_at: new Date().toISOString() })
-      .eq("id", values.delivery_id)
-      .eq("business_id", businessId);
+    throw new Error(rpcErr.message || "Failed to pack delivery");
   }
 
   return { success: true, message: `Delivery ${delivery.delivery_number} packed successfully` };
@@ -941,7 +913,7 @@ export async function dispatchDelivery(
   // - Validation against Available Manual Ready Stock (rejects if insufficient)
   // - Validation against Remaining Order Quantity (rejects if over-dispatch)
   // - Single transactional stock deduction and inventory_transactions record
-  // - Automatic posting to customer ledger
+  // - Customer ledger debit is deferred strictly until DELIVERED completion
   const { error: rpcErr } = await supabase.rpc("dispatch_delivery", {
     p_business_id: businessId,
     p_delivery_id: values.delivery_id,
@@ -949,38 +921,12 @@ export async function dispatchDelivery(
     p_driver: normalizedDriver,
     p_tracking_number: normalizedTracking,
     p_notes: values.notes || null,
+    p_driver_phone: normalizedDriverPhone,
+    p_dispatched_at: dispatchTimestamp,
   });
 
   if (rpcErr) {
     throw new Error(rpcErr.message || "Failed to dispatch delivery.");
-  }
-
-  const adminClient = createAdminSupabaseClient();
-  const clientToUse = adminClient || supabase;
-
-  // 4. Ensure driver_phone and timestamps are persisted on deliveries table
-  await clientToUse
-    .from("deliveries")
-    .update({
-      vehicle: normalizedVehicle,
-      driver: normalizedDriver,
-      driver_phone: normalizedDriverPhone,
-      tracking_number: normalizedTracking,
-      dispatched_at: dispatchTimestamp,
-      updated_at: new Date().toISOString(),
-    })
-    .eq("id", values.delivery_id)
-    .eq("business_id", businessId);
-
-  // Step 2: Post delivery to customer ledger and adjust available advance atomically
-  try {
-    await clientToUse.rpc("post_delivery_to_customer_ledger", {
-      p_business_id: businessId,
-      p_delivery_id: values.delivery_id,
-      p_operator_id: context.user.id,
-    });
-  } catch (postErr) {
-    console.warn("[dispatchDelivery] Notice posting delivery to customer ledger:", postErr);
   }
 
   // 8. Recalculate order delivery status and schedules
@@ -1255,6 +1201,18 @@ export async function completeDelivery(
     // Non-fatal
   }
 
+  try {
+    revalidatePath("/delivery");
+    revalidatePath(`/delivery/${values.delivery_id}`);
+    revalidatePath(`/orders/${delivery.order_id}`);
+    revalidatePath("/payments");
+    revalidatePath("/customers");
+    revalidatePath("/reports/customer-due");
+    revalidatePath("/dashboard");
+  } catch {
+    // Non-fatal
+  }
+
   return { success: true, message: "Delivery completed successfully" };
 }
 
@@ -1295,19 +1253,6 @@ export async function cancelDelivery(
     throw new Error("Delivery is already CANCELLED.");
   }
 
-  // Step 2: Reverse delivery customer ledger debit and restore advance if posted
-  try {
-    const adminClient = createAdminSupabaseClient() || supabase;
-    await adminClient.rpc("reverse_delivery_ledger_posting", {
-      p_business_id: businessId,
-      p_delivery_id: values.delivery_id,
-      p_reason: values.reason.trim(),
-      p_operator_id: context.user.id,
-    });
-  } catch (revErr) {
-    console.warn("[cancelDelivery] Notice reversing delivery ledger posting:", revErr);
-  }
-
   const { error: rpcErr } = await supabase.rpc("cancel_delivery", {
     p_business_id: businessId,
     p_delivery_id: values.delivery_id,
@@ -1315,100 +1260,27 @@ export async function cancelDelivery(
   });
 
   if (rpcErr) {
-    console.warn("cancel_delivery RPC error, executing atomic cancellation fallback:", rpcErr.message);
-    const adminClient = createAdminSupabaseClient() || supabase;
-
-    // If was dispatched or in_transit, return stock exactly once
-    if (["DISPATCHED", "IN_TRANSIT"].includes(delivery.status)) {
-      const { data: items } = await adminClient
-        .from("delivery_items")
-        .select("product_id, delivered_quantity")
-        .eq("delivery_id", values.delivery_id)
-        .eq("business_id", businessId);
-
-      for (const it of items ?? []) {
-        const qty = Number(it.delivered_quantity) || 0;
-        if (qty > 0) {
-          const { data: inv } = await adminClient
-            .from("inventory")
-            .select("id, current_stock, available_stock")
-            .eq("business_id", businessId)
-            .eq("item_type", "finished_good")
-            .eq("item_id", it.product_id)
-            .maybeSingle();
-
-          if (inv) {
-            await adminClient
-              .from("inventory")
-              .update({
-                current_stock: Number(inv.current_stock) + qty,
-                available_stock: Number(inv.available_stock) + qty,
-                updated_at: new Date().toISOString(),
-              })
-              .eq("id", inv.id);
-
-            await adminClient.from("inventory_transactions").insert({
-              business_id: businessId,
-              item_type: "finished_good",
-              item_id: it.product_id,
-              transaction_type: "STOCK_IN",
-              quantity: qty,
-              reference_type: "delivery_cancellation",
-              reference_id: values.delivery_id,
-              notes: `Finished goods returned from cancelled delivery: ${values.reason.trim()}`,
-              created_by: context.user.id,
-            });
-          }
-        }
-      }
-
-      await adminClient
-        .from("delivery_items")
-        .update({ delivered_quantity: 0, updated_at: new Date().toISOString() })
-        .eq("delivery_id", values.delivery_id);
-    }
-
-    // Update status to CANCELLED
-    await adminClient
-      .from("deliveries")
-      .update({
-        status: "CANCELLED",
-        notes: `Cancelled: ${values.reason.trim()}`,
-        updated_at: new Date().toISOString(),
-      })
-      .eq("id", values.delivery_id)
-      .eq("business_id", businessId);
-
-    await adminClient.from("delivery_status_history").insert({
-      business_id: businessId,
-      delivery_id: values.delivery_id,
-      old_status: delivery.status,
-      new_status: "CANCELLED",
-      changed_by: context.user.id,
-      reason: values.reason.trim(),
-    });
+    throw new Error(rpcErr.message || "Failed to cancel delivery.");
   }
 
-  // Recalculate linked order delivery status
+  // Recalculate order delivery schedule dates (non-financial)
   try {
     await updateOrderDeliveryDatesFromSchedules(supabase, businessId, delivery.order_id);
-    const { data: otherActive } = await supabase
-      .from("deliveries")
-      .select("id, status")
-      .eq("order_id", delivery.order_id)
-      .eq("business_id", businessId)
-      .neq("status", "CANCELLED");
-
-    if (!otherActive || otherActive.length === 0) {
-      await supabase
-        .from("orders")
-        .update({ delivery_status: "PENDING", updated_at: new Date().toISOString() })
-        .eq("id", delivery.order_id)
-        .eq("business_id", businessId)
-        .neq("delivery_status", "DELIVERED");
-    }
   } catch (err) {
     console.warn("Could not recalculate delivery dates after cancellation:", err);
+  }
+
+  try {
+    revalidatePath("/delivery");
+    revalidatePath(`/delivery/${values.delivery_id}`);
+    revalidatePath(`/orders/${delivery.order_id}`);
+    revalidatePath("/orders");
+    revalidatePath("/payments");
+    revalidatePath("/customers");
+    revalidatePath("/reports/customer-due");
+    revalidatePath("/dashboard");
+  } catch {
+    // Non-fatal
   }
 
   return { success: true, message: "Delivery cancelled successfully" };
@@ -1749,358 +1621,66 @@ export async function createManualDelivery(
   const supabase = await createServerSupabaseClient();
   if (!supabase) throw new Error("Supabase client not available");
 
-  // 4. Verify order belongs to the customer and current business
-  const { data: order, error: orderErr } = await supabase
-    .from("orders")
-    .select(`
-      id,
-      order_number,
-      customer_id,
-      status,
-      delivery_status,
-      total_amount,
-      paid_amount,
-      due_amount,
-      expected_delivery_date,
-      customers(id, name, company_name)
-    `)
-    .eq("id", values.order_id)
-    .eq("business_id", businessId)
-    .maybeSingle();
-
-  if (orderErr || !order) {
-    throw new Error("Order not found or does not belong to your business.");
-  }
-
-  if (order.customer_id !== values.customer_id) {
-    throw new Error("Selected order does not belong to the selected customer.");
-  }
-
-  if (order.status === "CANCELLED") {
-    throw new Error(`Cannot deliver order ${order.order_number}: the order is CANCELLED.`);
-  }
-
-  if (order.delivery_status === "DELIVERED") {
-    throw new Error(`Cannot deliver order ${order.order_number}: the order has already been marked as DELIVERED.`);
-  }
-
-  // Check duplicate active delivery entries
-  const { data: existingDeliveries } = await supabase
-    .from("deliveries")
-    .select("id, delivery_number, status")
-    .eq("order_id", values.order_id)
-    .eq("business_id", businessId)
-    .neq("status", "CANCELLED");
-
-  if (existingDeliveries && existingDeliveries.length > 0) {
-    const active = existingDeliveries[0];
-    throw new Error(`An active delivery (${active.delivery_number}, status: ${active.status}) already exists for this order.`);
-  }
-
-  // 5. Fetch all order items
-  const { data: orderItems, error: itemsErr } = await supabase
-    .from("order_items")
-    .select("id, product_id, quantity, products(name, sku, unit)")
-    .eq("order_id", values.order_id)
-    .eq("business_id", businessId);
-
-  if (itemsErr || !orderItems || orderItems.length === 0) {
-    throw new Error("Cannot create delivery: the order has no items.");
-  }
-
-  // 6. Verify production completion or available finished goods stock (Full delivery check)
-  const { data: productionOrders } = await supabase
-    .from("production_orders")
-    .select("id, order_item_id, product_id, status, quantity, completed_quantity")
-    .eq("order_id", values.order_id)
-    .eq("business_id", businessId);
-
-  const incompleteReasons: string[] = [];
-  const inventoryDeductionPlan: Array<{
-    productId: string;
-    inventoryId: string;
-    quantity: number;
-    originalCurrent: number;
-    originalReserved: number;
-    originalAvailable: number;
-    reservedPortion: number;
-  }> = [];
-
-  for (const item of orderItems) {
-    const requiredQty = Number(item.quantity) || 0;
-    const prod = Array.isArray(item.products) ? item.products[0] : item.products;
-    const prodName = prod?.name || item.product_id;
-    const prodSku = prod?.sku || "";
-
-    const matchingPOs = (productionOrders ?? []).filter(
-      (po) =>
-        po.order_item_id === item.id || (!po.order_item_id && po.product_id === item.product_id)
-    );
-
-    const completedPOQty = matchingPOs.reduce(
-      (sum, po) => sum + (Number(po.completed_quantity) || 0),
-      0
-    );
-    const allPOsDone =
-      matchingPOs.length > 0 &&
-      matchingPOs.every(
-        (po) => po.status === "COMPLETED" || po.status === "READY_FOR_DISPATCH"
-      );
-
-    // Fetch inventory
-    const { data: invRow } = await supabase
-      .from("inventory")
-      .select("id, current_stock, available_stock, reserved_stock")
-      .eq("business_id", businessId)
-      .eq("item_type", "finished_good")
-      .eq("item_id", item.product_id)
-      .maybeSingle();
-
-    const currentStock = Number(invRow?.current_stock) || 0;
-    const reservedStock = Number(invRow?.reserved_stock) || 0;
-    const availableStock = Number(invRow?.available_stock) || 0;
-
-    // Check readiness: either POs completed OR physical finished goods stock available
-    const hasEnoughStockOrPO = (allPOsDone && completedPOQty >= requiredQty) || currentStock >= requiredQty;
-
-    if (!hasEnoughStockOrPO) {
-      incompleteReasons.push(
-        `${prodName} ${prodSku ? `(${prodSku})` : ""}: completed ${completedPOQty}/${requiredQty} in production, physical stock ${currentStock}/${requiredQty}`
-      );
-    }
-
-    if (!invRow) {
-      throw new Error(`Inventory record not found for finished good "${prodName}".`);
-    }
-
-    if (currentStock < requiredQty) {
-      incompleteReasons.push(
-        `Insufficient warehouse stock for "${prodName}": current physical stock is ${currentStock}, required ${requiredQty}.`
-      );
-    }
-
-    // Determine reservation for this specific order
-    const { data: orderTxs } = await supabase
-      .from("inventory_transactions")
-      .select("quantity, reference_type")
-      .eq("business_id", businessId)
-      .eq("reference_id", values.order_id)
-      .eq("item_id", item.product_id)
-      .eq("item_type", "finished_good");
-
-    let activeOrderReservation = 0;
-    (orderTxs ?? []).forEach((tx) => {
-      if (tx.reference_type === "ORDER_RESERVATION") {
-        activeOrderReservation += Number(tx.quantity) || 0;
-      } else if (
-        tx.reference_type === "ORDER_DISPATCH_RELEASE" ||
-        tx.reference_type === "ORDER_CANCELLATION_RELEASE"
-      ) {
-        activeOrderReservation -= Number(tx.quantity) || 0;
-      }
-    });
-    activeOrderReservation = Math.max(0, activeOrderReservation);
-
-    const reservedPortion = Math.min(requiredQty, activeOrderReservation);
-
-    inventoryDeductionPlan.push({
-      productId: item.product_id,
-      inventoryId: invRow.id,
-      quantity: requiredQty,
-      originalCurrent: currentStock,
-      originalReserved: reservedStock,
-      originalAvailable: availableStock,
-      reservedPortion,
-    });
-  }
-
-  if (incompleteReasons.length > 0) {
-    throw new Error(
-      `Cannot mark order as fully Delivered: all required items must be ready or production-complete. Incomplete items: ${incompleteReasons.join("; ")}`
-    );
-  }
-
-  // 7. Generate unique delivery number
-  const datePrefix = values.delivery_date.replace(/-/g, "");
-  const orderSlug = order.order_number.replace(/[^A-Z0-9]/gi, "").slice(-4).toUpperCase();
-  const randomSuffix = Math.random().toString(36).substring(2, 6).toUpperCase();
-  let uniqueDeliveryNumber = `DEL-${datePrefix}-${orderSlug}-${randomSuffix}`;
-
-  // Double check uniqueness
-  const { data: dupCheck } = await supabase
-    .from("deliveries")
-    .select("id")
-    .eq("business_id", businessId)
-    .eq("delivery_number", uniqueDeliveryNumber)
-    .maybeSingle();
-
-  if (dupCheck) {
-    uniqueDeliveryNumber = `DEL-${datePrefix}-${orderSlug}-${Date.now().toString(36).slice(-4).toUpperCase()}`;
-  }
-
-  const adminClient = createAdminSupabaseClient();
-  const dbClient = adminClient || supabase;
-
-  const deliveryTimestamp = `${values.delivery_date}T12:00:00.000Z`;
-
-  // 8. Atomically insert delivery record
-  const { data: newDelivery, error: delErr } = await dbClient
-    .from("deliveries")
-    .insert({
-      business_id: businessId,
-      order_id: order.id,
-      delivery_number: uniqueDeliveryNumber,
-      invoice_number: normalizedInvoiceNumber,
-      status: "DELIVERED",
-      expected_delivery_date: order.expected_delivery_date || values.delivery_date,
-      vehicle: normalizedVehicle,
-      driver: normalizedDriverName,
-      driver_phone: driverMobileVal,
-      dispatched_at: deliveryTimestamp,
-      delivered_at: deliveryTimestamp,
-      notes: values.notes?.trim() || null,
-    })
-    .select("id")
-    .single();
-
-  if (delErr || !newDelivery) {
-    throw new Error(`Failed to create delivery record: ${delErr?.message || "Database insert error"}`);
-  }
-
-  const deliveryId = newDelivery.id;
-
-  // 9. Insert delivery items
-  const deliveryItemsData = orderItems.map((it) => ({
-    business_id: businessId,
-    delivery_id: deliveryId,
-    order_item_id: it.id,
-    product_id: it.product_id,
-    ordered_quantity: it.quantity,
-    delivered_quantity: it.quantity,
-  }));
-
-  const { error: itemsInsertErr } = await dbClient
-    .from("delivery_items")
-    .insert(deliveryItemsData);
-
-  if (itemsInsertErr) {
-    // Attempt rollback
-    await dbClient.from("deliveries").delete().eq("id", deliveryId);
-    throw new Error(`Failed to save delivery items: ${itemsInsertErr.message}`);
-  }
-
-  // 10. Deduct stock and release reservations exactly once
-  for (const plan of inventoryDeductionPlan) {
-    const newCurrent = Math.max(0, plan.originalCurrent - plan.quantity);
-    const newReserved = Math.max(0, plan.originalReserved - plan.reservedPortion);
-    const newAvailable = Math.max(0, newCurrent - newReserved);
-
-    await dbClient
-      .from("inventory")
-      .update({
-        current_stock: newCurrent,
-        reserved_stock: newReserved,
-        available_stock: newAvailable,
-        updated_at: new Date().toISOString(),
-      })
-      .eq("id", plan.inventoryId)
-      .eq("business_id", businessId);
-
-    // Record stock deduction transaction
-    await dbClient.from("inventory_transactions").insert({
-      business_id: businessId,
-      item_type: "finished_good",
-      item_id: plan.productId,
-      transaction_type: "STOCK_OUT",
-      quantity: plan.quantity,
-      reference_type: "delivery_dispatch",
-      reference_id: deliveryId,
-      notes: `Delivered via ${uniqueDeliveryNumber} for Order ${order.order_number}`,
-      created_by: context.user.id,
-    });
-
-    // Record reservation release if there was an order reservation
-    if (plan.reservedPortion > 0) {
-      await dbClient.from("inventory_transactions").insert({
-        business_id: businessId,
-        item_type: "finished_good",
-        item_id: plan.productId,
-        transaction_type: "ADJUSTMENT",
-        quantity: plan.reservedPortion,
-        reference_type: "ORDER_DISPATCH_RELEASE",
-        reference_id: order.id,
-        notes: `Released reservation of ${plan.reservedPortion} units upon delivery ${uniqueDeliveryNumber}`,
-        created_by: context.user.id,
-      });
-    }
-  }
-
-  // 11. Atomically update order delivery_status to DELIVERED
-  // Note: preserve existing payment status, paid_amount, due_amount
-  const { error: orderUpdateErr } = await dbClient
-    .from("orders")
-    .update({
-      delivery_status: "DELIVERED",
-      updated_at: new Date().toISOString(),
-    })
-    .eq("id", order.id)
-    .eq("business_id", businessId);
-
-  if (orderUpdateErr) {
-    console.warn("Could not update order delivery_status:", orderUpdateErr);
-  }
-
-  // 12. Insert status history audit trail
-  await dbClient.from("delivery_status_history").insert({
-    business_id: businessId,
-    delivery_id: deliveryId,
-    old_status: null,
-    new_status: "DELIVERED",
-    changed_by: context.user.id,
-    reason: values.notes?.trim() || "Manual delivery entry recorded",
+  // 4. Execute entire manual delivery (order locking, readiness/stock validation,
+  //    inventory deduction, reservation release, delivery/items creation, order status,
+  //    ledger posting & advance allocation) in a single ACID PostgreSQL transaction.
+  const { data, error: rpcErr } = await supabase.rpc("create_manual_delivery", {
+    p_business_id: businessId,
+    p_customer_id: values.customer_id.trim(),
+    p_order_id: values.order_id.trim(),
+    p_delivery_date: values.delivery_date,
+    p_vehicle: normalizedVehicle,
+    p_invoice_number: normalizedInvoiceNumber,
+    p_driver_name: normalizedDriverName,
+    p_driver_phone: driverMobileVal,
+    p_notes: values.notes?.trim() || null,
+    p_operator_id: context.user.id,
   });
 
-  // 13. Audit log
-  await dbClient.from("audit_logs").insert({
-    business_id: businessId,
-    user_id: context.user.id,
-    action: "MANUAL_DELIVERY_CREATED",
-    entity_type: "delivery",
-    entity_id: deliveryId,
-    new_data: {
-      delivery_number: uniqueDeliveryNumber,
-      invoice_number: normalizedInvoiceNumber,
-      order_number: order.order_number,
-      order_id: order.id,
-      customer_id: values.customer_id,
-      delivery_date: values.delivery_date,
-      vehicle: normalizedVehicle,
-      driver: normalizedDriverName,
-      driver_phone: driverMobileVal,
-      status: "DELIVERED",
-    },
-  });
+  if (rpcErr || !data) {
+    throw new Error(rpcErr?.message || "Failed to create manual delivery.");
+  }
 
-  // 14. Recalculate delivery dates and schedule queue
+  const res = data as {
+    success: boolean;
+    delivery_id: string;
+    delivery_number: string;
+    order_number: string;
+  };
+
+  // 5. Non-critical side-effects: recalculate delivery schedules & production queue
   try {
-    await updateOrderDeliveryDatesFromSchedules(supabase, businessId, order.id);
+    await updateOrderDeliveryDatesFromSchedules(supabase, businessId, values.order_id);
     await scheduleProductionQueue(supabase, businessId);
   } catch (err) {
     console.warn("Could not recalculate delivery dates after manual delivery:", err);
   }
 
   try {
-    await notifyDeliveryEvent(businessId, deliveryId, order.id, "delivered", context.user.id);
+    await notifyDeliveryEvent(businessId, res.delivery_id, values.order_id, "delivered", context.user.id);
+  } catch {
+    // Non-fatal
+  }
+
+  try {
+    revalidatePath("/delivery");
+    revalidatePath(`/delivery/${res.delivery_id}`);
+    revalidatePath(`/orders/${values.order_id}`);
+    revalidatePath("/orders");
+    revalidatePath("/payments");
+    revalidatePath("/customers");
+    revalidatePath("/reports/customer-due");
+    revalidatePath("/dashboard");
   } catch {
     // Non-fatal
   }
 
   return {
     success: true,
-    delivery_id: deliveryId,
-    delivery_number: uniqueDeliveryNumber,
-    order_number: order.order_number,
-    message: `Delivery ${uniqueDeliveryNumber} created successfully for Order ${order.order_number}! Status: Delivered.`,
+    delivery_id: res.delivery_id,
+    delivery_number: res.delivery_number,
+    order_number: res.order_number,
+    message: `Delivery ${res.delivery_number} created successfully for Order ${res.order_number}! Status: Delivered.`,
   };
 }
 

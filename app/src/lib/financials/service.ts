@@ -21,9 +21,41 @@ export interface FinancialDateRangeParams {
   customEndDate?: string | null;
 }
 
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Returns the current business calendar date in Asia/Kolkata (YYYY-MM-DD),
+ * independent of Node/edge server timezone.
+ */
+export function getTodayIST(): string {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+}
+
+/**
+ * Shifts an ISO YYYY-MM-DD date string by deltaDays safely in UTC calendar arithmetic.
+ */
+function addDaysToIsoDate(isoDate: string, deltaDays: number): string {
+  const [y, m, d] = isoDate.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())}`;
+}
+
+/**
+ * Clamps any optional as-of date to at most today (IST) so future-dated payments
+ * or ledger entries never deflate current customer outstanding receivables.
+ */
+export function clampAsOfDateToTodayIST(asOfDate?: string | null): string {
+  const todayIST = getTodayIST();
+  if (!asOfDate) return todayIST;
+  const normalized = asOfDate.slice(0, 10);
+  if (!ISO_DATE_RE.test(normalized)) return todayIST;
+  return normalized < todayIST ? normalized : todayIST;
+}
+
 /**
  * Standardized date range resolver ensuring consistent date filters
- * and business timezone across Dashboard, Sales, Expenses, Profit and Reports.
+ * and business timezone (Asia/Kolkata) across Dashboard, Sales, Expenses, Profit and Reports.
  */
 export function resolveFinancialDateRange(params?: FinancialDateRangeParams): {
   startDate: string | null;
@@ -51,32 +83,21 @@ export function resolveFinancialDateRange(params?: FinancialDateRangeParams): {
     };
   }
 
-  const now = new Date();
-  // Get date in YYYY-MM-DD using local/business calendar
-  const year = now.getFullYear();
-  const month = now.getMonth();
-  const date = now.getDate();
-
-  const pad = (n: number) => String(n).padStart(2, "0");
-  const formatDate = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const todayIST = getTodayIST();
 
   switch (params.dateRange) {
     case "today": {
-      const todayStr = formatDate(now);
-      return { startDate: todayStr, endDate: todayStr };
+      return { startDate: todayIST, endDate: todayIST };
     }
     case "7d": {
-      const start = new Date(year, month, date - 6);
-      return { startDate: formatDate(start), endDate: formatDate(now) };
+      return { startDate: addDaysToIsoDate(todayIST, -6), endDate: todayIST };
     }
     case "30d": {
-      const start = new Date(year, month, date - 29);
-      return { startDate: formatDate(start), endDate: formatDate(now) };
+      return { startDate: addDaysToIsoDate(todayIST, -29), endDate: todayIST };
     }
     case "this_month": {
-      const start = new Date(year, month, 1);
-      const end = new Date(year, month + 1, 0);
-      return { startDate: formatDate(start), endDate: formatDate(end) };
+      // Cap current month's endDate at todayIST so future-dated entries are excluded from current position
+      return { startDate: `${todayIST.slice(0, 7)}-01`, endDate: todayIST };
     }
     default: {
       return {
@@ -118,14 +139,15 @@ export async function getPaymentsFinancials(
   businessId: string,
   options?: { startDate?: string | null; endDate?: string | null; customerId?: string | null }
 ): Promise<{ total_collected: number; payment_count: number }> {
+  const effectiveEndDate = clampAsOfDateToTodayIST(options?.endDate);
   let query = supabase
     .from("payments")
     .select("id, amount")
     .eq("business_id", businessId)
-    .eq("status", "SUCCESS");
+    .eq("status", "SUCCESS")
+    .lte("payment_date", effectiveEndDate);
 
   if (options?.startDate) query = query.gte("payment_date", options.startDate);
-  if (options?.endDate) query = query.lte("payment_date", options.endDate);
   if (options?.customerId) query = query.eq("customer_id", options.customerId);
 
   const { data, error } = await query;
@@ -153,14 +175,15 @@ export async function getPaymentsFinancials(
 export async function getTotalCustomerOutstanding(
   supabase: SupabaseClient,
   businessId: string,
-  asOfDate?: string | null
+  asOfDate?: string | null,
+  customerId?: string | null
 ): Promise<{ totalOutstanding: number; asOfDate: string }> {
-  const asOf = asOfDate || new Date().toISOString().split("T")[0];
+  const asOf = clampAsOfDateToTodayIST(asOfDate);
   const { data, error } = await supabase.rpc("get_customer_outstanding_report", {
     p_business_id: businessId,
     p_start_date: null,
     p_end_date: asOf,
-    p_customer_id: null,
+    p_customer_id: customerId || null,
     p_min_due: null,
     p_limit: null,
     p_offset: 0,
@@ -209,16 +232,17 @@ export async function getDeliveredRecognizedRevenue(
   businessId: string,
   options?: { startDate?: string | null; endDate?: string | null; customerId?: string | null }
 ): Promise<DeliveryRecognizedRevenue> {
-  // 1. Fetch completed, non-reversed deliveries in period
+  const effectiveEndDate = clampAsOfDateToTodayIST(options?.endDate);
+  // 1. Fetch completed, non-reversed deliveries in period (using IST calendar boundaries)
   let delivQuery = supabase
     .from("deliveries")
     .select("id, order_id, delivered_at")
     .eq("business_id", businessId)
     .eq("status", "DELIVERED")
-    .eq("is_ledger_reversed", false);
+    .eq("is_ledger_reversed", false)
+    .lte("delivered_at", `${effectiveEndDate}T23:59:59.999+05:30`);
 
-  if (options?.startDate) delivQuery = delivQuery.gte("delivered_at", `${options.startDate}T00:00:00Z`);
-  if (options?.endDate) delivQuery = delivQuery.lte("delivered_at", `${options.endDate}T23:59:59Z`);
+  if (options?.startDate) delivQuery = delivQuery.gte("delivered_at", `${options.startDate}T00:00:00+05:30`);
   if (options?.customerId) delivQuery = delivQuery.eq("customer_id", options.customerId);
 
   const { data: delivData, error: delivErr } = await delivQuery;
@@ -234,17 +258,29 @@ export async function getDeliveredRecognizedRevenue(
   let deliveredGst = 0;
 
   if (deliveryIds.length > 0) {
-    // 2. Query delivery items for completed dispatches
-    const { data: diRows, error: diErr } = await supabase
-      .from("delivery_items")
-      .select("id, delivery_id, order_item_id, delivered_quantity")
-      .in("delivery_id", deliveryIds);
+    // 2. Query delivery items & parent order tax_type for completed dispatches
+    const [{ data: diRows, error: diErr }, { data: ordRows, error: ordErr }] = await Promise.all([
+      supabase
+        .from("delivery_items")
+        .select("id, delivery_id, order_item_id, delivered_quantity, unit_price, discount_rate, tax_rate, taxable_amount, cgst_amount, sgst_amount, igst_amount")
+        .in("delivery_id", deliveryIds),
+      orderIds.length > 0
+        ? supabase.from("orders").select("id, tax_type").in("id", orderIds)
+        : Promise.resolve({ data: [], error: null }),
+    ]);
 
     if (diErr) {
       console.error("getDeliveredRecognizedRevenue diRows error:", diErr);
     }
+    if (ordErr) {
+      console.error("getDeliveredRecognizedRevenue ordRows error:", ordErr);
+    }
 
+    const delOrderMap = new Map(deliveredDeliveries.map((d: any) => [d.id, d.order_id]));
+    const ordTaxTypeMap = new Map((ordRows || []).map((o: any) => [o.id, o.tax_type || "INTRA_STATE"]));
     const orderItemIds = Array.from(new Set((diRows || []).map((di: any) => di.order_item_id).filter(Boolean)));
+    const oiMap = new Map<string, any>();
+
     if (orderItemIds.length > 0) {
       const { data: oiRows, error: oiErr } = await supabase
         .from("order_items")
@@ -254,24 +290,46 @@ export async function getDeliveredRecognizedRevenue(
       if (oiErr) {
         console.error("getDeliveredRecognizedRevenue oiRows error:", oiErr);
       }
-
-      const oiMap = new Map((oiRows || []).map((oi: any) => [oi.id, oi]));
-
-      for (const di of diRows || []) {
-        const oi = oiMap.get(di.order_item_id);
-        if (!oi) continue;
-
-        const delivQty = Number(di.delivered_quantity || 0);
-        const uPrice = Number(oi.unit_price || 0);
-        const discRate = Number(oi.discount_rate || 0);
-        const tRate = Number(oi.tax_rate || 0);
-
-        const netDeliveredItemTaxable = Math.round(delivQty * uPrice * (1 - discRate / 100) * 100) / 100;
-        const itemDeliveredGst = Math.round(netDeliveredItemTaxable * (tRate / 100) * 100) / 100;
-
-        deliveredTaxable += netDeliveredItemTaxable;
-        deliveredGst += itemDeliveredGst;
+      for (const oi of oiRows || []) {
+        oiMap.set(oi.id, oi);
       }
+    }
+
+    for (const di of diRows || []) {
+      const oi = oiMap.get(di.order_item_id);
+      const delivQty = Number(di.delivered_quantity || 0);
+      if (delivQty <= 0) continue;
+
+      const uPrice = di.unit_price != null ? Number(di.unit_price) : Number(oi?.unit_price || 0);
+      const discRate =
+        di.discount_rate != null && Number(di.discount_rate) !== 0
+          ? Number(di.discount_rate)
+          : Number(oi?.discount_rate || 0);
+      const tRate = di.tax_rate != null ? Number(di.tax_rate) : Number(oi?.tax_rate || 0);
+
+      const storedTaxable = Number(di.taxable_amount || 0);
+      const netDeliveredItemTaxable =
+        storedTaxable > 0
+          ? Math.round(storedTaxable * 100) / 100
+          : Math.round(delivQty * uPrice * (1 - discRate / 100) * 100) / 100;
+
+      const storedGst = Number(di.cgst_amount || 0) + Number(di.sgst_amount || 0) + Number(di.igst_amount || 0);
+      let itemDeliveredGst = 0;
+      if (storedGst > 0) {
+        itemDeliveredGst = Math.round(storedGst * 100) / 100;
+      } else {
+        const orderId = oi?.order_id || delOrderMap.get(di.delivery_id);
+        const taxType = ordTaxTypeMap.get(orderId) || "INTRA_STATE";
+        if (taxType === "INTER_STATE") {
+          itemDeliveredGst = Math.round(netDeliveredItemTaxable * (tRate / 100) * 100) / 100;
+        } else {
+          const half = Math.round(netDeliveredItemTaxable * (tRate / 200) * 100) / 100;
+          itemDeliveredGst = Math.round((half + half) * 100) / 100;
+        }
+      }
+
+      deliveredTaxable += netDeliveredItemTaxable;
+      deliveredGst += itemDeliveredGst;
     }
   }
 
@@ -280,10 +338,10 @@ export async function getDeliveredRecognizedRevenue(
     .from("orders")
     .select("subtotal")
     .eq("business_id", businessId)
-    .eq("status", "CONFIRMED");
+    .eq("status", "CONFIRMED")
+    .lte("order_date", effectiveEndDate);
 
   if (options?.startDate) unfulfilledQuery = unfulfilledQuery.gte("order_date", options.startDate);
-  if (options?.endDate) unfulfilledQuery = unfulfilledQuery.lte("order_date", options.endDate);
   if (options?.customerId) unfulfilledQuery = unfulfilledQuery.eq("customer_id", options.customerId);
 
   const { data: unfulfilledOrders } = await unfulfilledQuery;
@@ -298,10 +356,10 @@ export async function getDeliveredRecognizedRevenue(
     .from("goods_returns")
     .select("id, return_number, adjustment_amount, product_id, order_item_id, delivery_id, return_date")
     .eq("business_id", businessId)
-    .eq("status", "POSTED");
+    .eq("status", "POSTED")
+    .lte("return_date", effectiveEndDate);
 
   if (options?.startDate) retQuery = retQuery.gte("return_date", options.startDate);
-  if (options?.endDate) retQuery = retQuery.lte("return_date", options.endDate);
   if (options?.customerId) retQuery = retQuery.eq("customer_id", options.customerId);
 
   const { data: retData, error: retErr } = await retQuery;
@@ -565,18 +623,20 @@ export async function getSalesFinancials(
     customerId: options?.customerId,
   });
 
-  // Calculate true company-wide outstanding balance if not filtering by customer;
-  // if filtering by customer, use order_due_sum
-  let finalOutstanding = order_due_sum;
-  if (!options?.customerId) {
-    const custOut = await getTotalCustomerOutstanding(supabase, businessId, options?.endDate);
-    finalOutstanding = custOut.totalOutstanding;
-  }
+  // Calculate true authoritative outstanding balance as of endDate (or today IST)
+  const effectiveAsOfDate = clampAsOfDateToTodayIST(options?.endDate);
+  const custOut = await getTotalCustomerOutstanding(
+    supabase,
+    businessId,
+    effectiveAsOfDate,
+    options?.customerId
+  );
+  const finalOutstanding = custOut.totalOutstanding;
 
   // Option A: Delivery-Based Recognized Revenue (excluding GST and deducting posted taxable sales returns)
   const deliveryRevenue = await getDeliveredRecognizedRevenue(supabase, businessId, {
     startDate: options?.startDate,
-    endDate: options?.endDate,
+    endDate: effectiveAsOfDate,
     customerId: options?.customerId,
   });
 

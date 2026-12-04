@@ -1,6 +1,7 @@
 import "server-only";
 
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { clampAsOfDateToTodayIST } from "@/lib/financials/service";
 import type {
   CustomerOpeningBalance,
   CustomerBalanceType,
@@ -273,7 +274,7 @@ export async function calculateCustomerBalanceAsOf(
   customerId: string,
   asOfDate?: string
 ): Promise<number> {
-  const targetDate = asOfDate && DATE_REGEX.test(asOfDate) ? asOfDate : new Date().toISOString().slice(0, 10);
+  const targetDate = clampAsOfDateToTodayIST(asOfDate);
 
   const { data, error } = await supabase.rpc("calculate_customer_balance_as_of", {
     p_business_id: businessId,
@@ -285,27 +286,31 @@ export async function calculateCustomerBalanceAsOf(
     return data;
   }
 
-  // Fallback calculation in Node if RPC is unavailable
-  const ob = await getCustomerOpeningBalance(supabase, businessId, customerId);
+  // Fallback calculation in Node if RPC is unavailable: permanent baseline + all ledger rows <= targetDate
+  const { data: ob } = await supabase
+    .from("customer_opening_balances")
+    .select("amount, balance_type, initial_amount, initial_balance_type")
+    .eq("business_id", businessId)
+    .eq("customer_id", customerId)
+    .order("as_on_date", { ascending: false })
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
   let base = 0;
-  let cutoff: string | null = null;
-  if (ob && ob.as_on_date <= targetDate) {
-    base = ob.balance_type === "RECEIVABLE" ? ob.amount : -ob.amount;
-    cutoff = ob.as_on_date;
+  if (ob) {
+    const baseAmt = Number(ob.initial_amount ?? ob.amount ?? 0);
+    const baseType = ob.initial_balance_type ?? ob.balance_type;
+    base = baseType === "RECEIVABLE" ? baseAmt : -baseAmt;
   }
 
-  let txQuery = supabase
+  const { data: txs } = await supabase
     .from("customer_ledger")
-    .select("debit, credit, entry_date")
+    .select("debit, credit")
     .eq("business_id", businessId)
     .eq("customer_id", customerId)
     .lte("entry_date", targetDate);
 
-  if (cutoff) {
-    txQuery = txQuery.gt("entry_date", cutoff);
-  }
-
-  const { data: txs } = await txQuery;
   let debits = 0;
   let credits = 0;
   for (const t of txs || []) {
@@ -313,7 +318,7 @@ export async function calculateCustomerBalanceAsOf(
     credits += Number(t.credit || 0);
   }
 
-  return base + debits - credits;
+  return Math.round((base + debits - credits) * 100) / 100;
 }
 
 /**

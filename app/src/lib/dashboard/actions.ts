@@ -24,6 +24,7 @@ import {
   getExpenseTrendFinancials,
   getPaymentTrendFinancials,
   getTotalCustomerOutstanding,
+  clampAsOfDateToTodayIST,
 } from "@/lib/financials/service";
 
 import type { SalesSummary, ExpensesSummary } from "@/types/expense";
@@ -91,7 +92,7 @@ export async function getDashboardSummary(
       total_expenses: 0,
       expense_count: 0,
     };
-    let outstandingAsOfDate = endDate || new Date().toISOString().split("T")[0];
+    let outstandingAsOfDate = clampAsOfDateToTodayIST(endDate);
 
     const isAdminOrSuper = context.roleKey === "admin" || context.roleKey === "super_admin";
     if (isAdminOrSuper) {
@@ -858,7 +859,9 @@ export async function getDashboardData(
   try {
     const context = existingContext ?? (await getAuthContext());
     const businessId = context?.user?.business_id ?? "default";
-    const cacheKey = `${businessId}:${filters.dateRange || "30d"}:${filters.customStartDate || ""}:${filters.customEndDate || ""}`;
+    const roleScope = context?.roleKey ?? "anon";
+    const userScope = context?.user?.id ?? "anon";
+    const cacheKey = `${businessId}:${roleScope}:${userScope}:${filters.dateRange || "30d"}:${filters.customStartDate || ""}:${filters.customEndDate || ""}`;
     const now = Date.now();
     const cached = dashboardCache.get(cacheKey);
     if (cached && cached.expiresAt > now) {

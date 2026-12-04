@@ -37,6 +37,7 @@ import { getProductQualityStandard, QUALITY_STANDARDS } from "@/types/product";
 import {
   resolveFinancialDateRange,
   getProfitByPeriodFinancials,
+  clampAsOfDateToTodayIST,
 } from "@/lib/financials/service";
 import { calculateReportTotals } from "@/lib/reports/totals";
 import {
@@ -1313,12 +1314,13 @@ export async function getCustomerDueReport(
   if (!supabase) throw new Error("Supabase client not available");
 
   const { startDate, endDate } = resolveDateRange(filters);
+  const effectiveEndDate = clampAsOfDateToTodayIST(endDate);
   const minDue = filters.minDueAmount ? parseFloat(filters.minDueAmount) : null;
 
   const { data, error } = await supabase.rpc("get_customer_outstanding_report", {
     p_business_id: context.user.business_id,
     p_start_date: startDate || null,
-    p_end_date: endDate || null,
+    p_end_date: effectiveEndDate,
     p_customer_id: filters.customerId || null,
     p_min_due: !isNaN(minDue as number) ? minDue : null,
     p_limit: limit,
@@ -1377,13 +1379,14 @@ export async function getCustomerDueSummary(
   if (!supabase) throw new Error("Supabase client not available");
 
   const { startDate, endDate } = resolveDateRange(filters);
+  const effectiveEndDate = clampAsOfDateToTodayIST(endDate);
   const minDue = filters.minDueAmount ? parseFloat(filters.minDueAmount) : null;
 
-  // Retrieve full dataset (p_limit: null, p_offset: 0) to compute aggregate company-wide totals across all pages
+  // Retrieve full dataset (p_limit: null, p_offset: 0) using the exact same effective as-of date as Dashboard
   const { data, error } = await supabase.rpc("get_customer_outstanding_report", {
     p_business_id: context.user.business_id,
     p_start_date: startDate || null,
-    p_end_date: endDate || null,
+    p_end_date: effectiveEndDate,
     p_customer_id: filters.customerId || null,
     p_min_due: !isNaN(minDue as number) ? minDue : null,
     p_limit: null,
@@ -1407,14 +1410,12 @@ export async function getCustomerDueSummary(
     if (due > 0) customersWithDue++;
   }
 
-  const asOf = endDate || new Date().toISOString().split("T")[0];
-
   return {
     totalDueAmount: Math.round(totalDue * 100) / 100,
     totalCustomerAdvance: Math.round(totalAdvance * 100) / 100,
     customersWithDueCount: customersWithDue,
     totalCustomersCount: (data || []).length,
-    asOfDate: asOf,
+    asOfDate: effectiveEndDate,
   };
 }
 
@@ -1430,71 +1431,225 @@ export async function getPendingInvoicesReport(
   const supabase = await createServerSupabaseClient();
   if (!supabase) throw new Error("Supabase client not available");
 
-  const { startDate, endDate } = resolveDateRange(filters);
+  const { endDate } = resolveDateRange(filters);
+  const effectiveEndDate = clampAsOfDateToTodayIST(endDate);
+  const round2 = (n: number) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+  const toIstDate = (ts: string | null | undefined) => {
+    if (!ts) return effectiveEndDate;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(ts)) return ts;
+    return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date(ts));
+  };
 
-  let query = supabase
-    .from("orders")
-    .select(`
-      id,
-      order_number,
-      order_date,
-      customer_id,
-      total_amount,
-      paid_amount,
-      due_amount,
-      status,
-      customer:customers(id, name, company_name)
-    `)
+  // 1. Only DELIVERED, non-reversed deliveries on or before effectiveEndDate qualify as receivables
+  let delivQuery = supabase
+    .from("deliveries")
+    .select("id, delivery_number, order_id, customer_id, delivered_at, total_amount")
     .eq("business_id", context.user.business_id)
-    .eq("status", "CONFIRMED")
-    .gt("due_amount", 0);
+    .eq("status", "DELIVERED")
+    .eq("is_ledger_reversed", false)
+    .lte("delivered_at", `${effectiveEndDate}T23:59:59.999+05:30`)
+    .order("delivered_at", { ascending: false });
 
-  if (filters.customerId) query = query.eq("customer_id", filters.customerId);
-  if (startDate) query = query.gte("order_date", startDate);
-  if (endDate) query = query.lte("order_date", endDate);
+  if (filters.customerId) delivQuery = delivQuery.eq("customer_id", filters.customerId);
 
-  const { data: orders, error: ordErr } = await query.order("order_date", { ascending: false });
-  if (ordErr) {
-    console.error("getPendingInvoicesReport error:", ordErr);
-    throw ordErr;
+  const { data: deliveries, error: delivErr } = await delivQuery;
+  if (delivErr) {
+    console.error("getPendingInvoicesReport deliveries error:", delivErr);
+    throw delivErr;
+  }
+  if (!deliveries || deliveries.length === 0) return [];
+
+  const deliveryIds = deliveries.map((d: any) => d.id);
+  const orderIds = Array.from(new Set(deliveries.map((d: any) => d.order_id).filter(Boolean)));
+  if (orderIds.length === 0) return [];
+
+  // 2. Batch-fetch parent orders (non-cancelled, active customers), line items, ledger entries, payments & allocations
+  const [ordRes, diRes, ledgerRes, payRes, allocRes] = await Promise.all([
+    supabase
+      .from("orders")
+      .select("id, order_number, order_date, customer_id, status, tax_type, customer:customers(id, name, company_name, status)")
+      .eq("business_id", context.user.business_id)
+      .neq("status", "CANCELLED")
+      .in("id", orderIds),
+    supabase
+      .from("delivery_items")
+      .select("id, delivery_id, order_item_id, delivered_quantity, unit_price, discount_rate, tax_rate, line_total")
+      .in("delivery_id", deliveryIds),
+    supabase
+      .from("customer_ledger")
+      .select("order_id, entry_type, debit, credit, entry_date, return_id")
+      .eq("business_id", context.user.business_id)
+      .in("order_id", orderIds)
+      .lte("entry_date", effectiveEndDate),
+    supabase
+      .from("payments")
+      .select("id, order_id, amount, payment_date, status")
+      .eq("business_id", context.user.business_id)
+      .eq("status", "SUCCESS")
+      .in("order_id", orderIds)
+      .lte("payment_date", effectiveEndDate),
+    supabase
+      .from("customer_advance_allocations")
+      .select("order_id, payment_id, allocated_amount, status")
+      .eq("business_id", context.user.business_id)
+      .eq("status", "ACTIVE")
+      .in("order_id", orderIds),
+  ]);
+
+  if (ordRes.error) {
+    console.error("getPendingInvoicesReport orders error:", ordRes.error);
+    throw ordRes.error;
   }
 
-  if (!orders || orders.length === 0) return [];
+  const diRows = diRes.data || [];
+  const missingPriceOiIds = Array.from(
+    new Set(
+      diRows
+        .filter((di: any) => di.order_item_id && (di.unit_price == null || di.tax_rate == null))
+        .map((di: any) => di.order_item_id)
+    )
+  );
+  const allocPaymentIds = Array.from(
+    new Set((allocRes.data || []).map((a: any) => a.payment_id).filter(Boolean))
+  );
 
-  const orderIds = orders.map((o) => o.id);
-  const { data: ledgerEntries, error: ledgErr } = await supabase
-    .from("customer_ledger")
-    .select("order_id, entry_type, debit, credit")
-    .eq("business_id", context.user.business_id)
-    .in("order_id", orderIds)
-    .in("entry_type", ["CREDIT_NOTE", "ADJUSTMENT"]);
+  const [oiRes, allocPayRes] = await Promise.all([
+    missingPriceOiIds.length > 0
+      ? supabase
+          .from("order_items")
+          .select("id, unit_price, discount_rate, tax_rate")
+          .in("id", missingPriceOiIds)
+      : Promise.resolve({ data: [] as any[] }),
+    allocPaymentIds.length > 0
+      ? supabase
+          .from("payments")
+          .select("id, payment_date, status")
+          .in("id", allocPaymentIds)
+      : Promise.resolve({ data: [] as any[] }),
+  ]);
 
-  if (ledgErr) {
-    console.error("Error fetching credit notes for pending orders:", ledgErr);
+  const oiMap = new Map((oiRes.data || []).map((oi: any) => [oi.id, oi]));
+  const allocPayMap = new Map((allocPayRes.data || []).map((p: any) => [p.id, p]));
+  const diByDelivery = new Map<string, any[]>();
+  for (const di of diRows) {
+    if (!diByDelivery.has(di.delivery_id)) diByDelivery.set(di.delivery_id, []);
+    diByDelivery.get(di.delivery_id)!.push(di);
   }
 
-  const adjMap: Record<string, number> = {};
-  for (const le of ledgerEntries || []) {
-    if (le.order_id) {
-      adjMap[le.order_id] = (adjMap[le.order_id] || 0) + Number(le.credit || 0);
+  const ordMap = new Map<string, any>();
+  for (const o of ordRes.data || []) {
+    const cust = (o as any).customer;
+    if (cust && cust.status && cust.status !== "ACTIVE") continue;
+    ordMap.set(o.id, o);
+  }
+
+  const deliveriesByOrder = new Map<string, any[]>();
+  for (const del of deliveries) {
+    if (!ordMap.has(del.order_id)) continue;
+    if (!deliveriesByOrder.has(del.order_id)) deliveriesByOrder.set(del.order_id, []);
+    deliveriesByOrder.get(del.order_id)!.push(del);
+  }
+
+  const ledgerStatsByOrder = new Map<
+    string,
+    { invoiceDebits: number; nonReturnAdjCredits: number; returnCredits: number }
+  >();
+  for (const le of ledgerRes.data || []) {
+    if (!le.order_id) continue;
+    const stats = ledgerStatsByOrder.get(le.order_id) || {
+      invoiceDebits: 0,
+      nonReturnAdjCredits: 0,
+      returnCredits: 0,
+    };
+    if (le.entry_type === "INVOICE") {
+      stats.invoiceDebits += Number(le.debit || 0);
+    } else if (le.entry_type === "CREDIT_NOTE" || (le.entry_type === "ADJUSTMENT" && le.return_id)) {
+      stats.returnCredits += Number(le.credit || 0);
+    } else if (le.entry_type === "ADJUSTMENT") {
+      stats.nonReturnAdjCredits += Number(le.credit || 0);
     }
+    ledgerStatsByOrder.set(le.order_id, stats);
+  }
+
+  const paidByOrder = new Map<string, number>();
+  for (const p of payRes.data || []) {
+    if (p.order_id) {
+      paidByOrder.set(p.order_id, round2((paidByOrder.get(p.order_id) || 0) + Number(p.amount || 0)));
+    }
+  }
+  for (const a of allocRes.data || []) {
+    if (!a.order_id) continue;
+    if (a.payment_id) {
+      const p = allocPayMap.get(a.payment_id);
+      if (p && (p.status !== "SUCCESS" || toIstDate(p.payment_date) > effectiveEndDate)) {
+        continue;
+      }
+    }
+    paidByOrder.set(a.order_id, round2((paidByOrder.get(a.order_id) || 0) + Number(a.allocated_amount || 0)));
   }
 
   const invoiceRows: InvoicePendingDueRow[] = [];
-  for (const o of orders) {
-    const billAmount = Number(o.total_amount || 0);
-    const paidAmount = Number(o.paid_amount || 0);
-    const creditNotes = Number(adjMap[o.id] || 0);
-    const pendingDue = Math.max(0, Math.round((billAmount - paidAmount - creditNotes) * 100) / 100);
+  for (const [orderId, ordDels] of deliveriesByOrder.entries()) {
+    const order = ordMap.get(orderId);
+    if (!order) continue;
+
+    let deliveredValue = 0;
+    const delNumbers: string[] = [];
+    let latestDeliveredDate = order.order_date;
+
+    for (const del of ordDels) {
+      if (del.delivery_number) delNumbers.push(del.delivery_number);
+      const delDate = toIstDate(del.delivered_at);
+      if (!latestDeliveredDate || delDate > latestDeliveredDate) {
+        latestDeliveredDate = delDate;
+      }
+
+      const explicitTotal = Number(del.total_amount || 0);
+      if (explicitTotal > 0) {
+        deliveredValue = round2(deliveredValue + explicitTotal);
+      } else {
+        for (const di of diByDelivery.get(del.id) || []) {
+          const qty = Number(di.delivered_quantity || 0);
+          if (qty <= 0) continue;
+          const oi = oiMap.get(di.order_item_id);
+          const uPrice = di.unit_price != null ? Number(di.unit_price) : Number(oi?.unit_price || 0);
+          const discRate =
+            di.discount_rate != null && Number(di.discount_rate) !== 0
+              ? Number(di.discount_rate)
+              : Number(oi?.discount_rate || 0);
+          const tRate = di.tax_rate != null ? Number(di.tax_rate) : Number(oi?.tax_rate || 0);
+          const taxable = round2(qty * uPrice * (1 - discRate / 100));
+          const gst =
+            order.tax_type === "INTER_STATE"
+              ? round2(taxable * (tRate / 100))
+              : round2(round2(taxable * (tRate / 200)) + round2(taxable * (tRate / 200)));
+          deliveredValue = round2(deliveredValue + taxable + gst);
+        }
+      }
+    }
+
+    const lStats = ledgerStatsByOrder.get(orderId) || {
+      invoiceDebits: 0,
+      nonReturnAdjCredits: 0,
+      returnCredits: 0,
+    };
+    const netOrderLedgerDebit = Math.max(0, round2(lStats.invoiceDebits - lStats.nonReturnAdjCredits));
+    // Reconcile delivered value with posted net ledger receivable so unposted/held items are not overstated
+    const billAmount = round2(Math.min(deliveredValue, netOrderLedgerDebit));
+    const paidAmount = round2(paidByOrder.get(orderId) || 0);
+    const creditNotes = round2(lStats.returnCredits);
+    const pendingDue = Math.max(0, round2(billAmount - paidAmount - creditNotes));
 
     if (pendingDue > 0) {
+      const cust = (order as any).customer;
       invoiceRows.push({
-        order_id: o.id,
-        invoice_number: o.order_number,
-        invoice_date: o.order_date,
-        customer_id: o.customer_id,
-        customer_name: (o as any).customer?.name || "—",
-        customer_company: (o as any).customer?.company_name || "—",
+        order_id: order.id,
+        invoice_number:
+          delNumbers.length > 0 ? `${order.order_number} (${delNumbers.join(", ")})` : order.order_number,
+        invoice_date: latestDeliveredDate,
+        customer_id: order.customer_id,
+        customer_name: cust?.name || "—",
+        customer_company: cust?.company_name || "—",
         bill_amount: billAmount,
         paid_amount: paidAmount,
         credit_notes: creditNotes,
@@ -1503,6 +1658,7 @@ export async function getPendingInvoicesReport(
     }
   }
 
+  invoiceRows.sort((a, b) => b.invoice_date.localeCompare(a.invoice_date) || b.invoice_number.localeCompare(a.invoice_number));
   return invoiceRows;
 }
 
@@ -1918,29 +2074,44 @@ export async function getReportFilterLookups(): Promise<{
   const supabase = await createServerSupabaseClient();
   if (!supabase) return { customers: [], products: [], rawMaterials: [], orders: [], districts: [] };
 
+  const canViewCustomers = hasPermission({ permissions: context.permissions }, "customers.view");
+  const canViewProducts = hasPermission({ permissions: context.permissions }, "products.view") || hasPermission({ permissions: context.permissions }, "orders.view");
+  const canViewMaterials = hasPermission({ permissions: context.permissions }, "raw_materials.view") || hasPermission({ permissions: context.permissions }, "inventory.view");
+  const canViewOrders = hasPermission({ permissions: context.permissions }, "orders.view") || hasPermission({ permissions: context.permissions }, "delivery.view") || hasPermission({ permissions: context.permissions }, "payments.view");
+
   const [custRes, prodRes, matRes, orderRes, orderDistrictsRes] = await Promise.all([
-    supabase
-      .from("customers")
-      .select("id, name, customer_addresses(district)")
-      .eq("business_id", context.user.business_id)
-      .order("name"),
-    supabase
-      .from("products")
-      .select("id, name, sku, quality_standard, qty_is_4985, qty_is_12786, qty_is_13487, qty_is_13488, qty_is_12785")
-      .eq("business_id", context.user.business_id)
-      .order("name"),
-    supabase.from("raw_materials").select("id, name").eq("business_id", context.user.business_id).order("name"),
-    supabase
-      .from("orders")
-      .select("id, order_number")
-      .eq("business_id", context.user.business_id)
-      .order("order_number", { ascending: false })
-      .limit(200),
-    supabase
-      .from("orders")
-      .select("district")
-      .eq("business_id", context.user.business_id)
-      .not("district", "is", null),
+    canViewCustomers
+      ? supabase
+          .from("customers")
+          .select("id, name, customer_addresses(district)")
+          .eq("business_id", context.user.business_id)
+          .order("name")
+      : Promise.resolve({ data: [] as any[] }),
+    canViewProducts
+      ? supabase
+          .from("products")
+          .select("id, name, sku, quality_standard, qty_is_4985, qty_is_12786, qty_is_13487, qty_is_13488, qty_is_12785")
+          .eq("business_id", context.user.business_id)
+          .order("name")
+      : Promise.resolve({ data: [] as any[] }),
+    canViewMaterials
+      ? supabase.from("raw_materials").select("id, name").eq("business_id", context.user.business_id).order("name")
+      : Promise.resolve({ data: [] as any[] }),
+    canViewOrders
+      ? supabase
+          .from("orders")
+          .select("id, order_number")
+          .eq("business_id", context.user.business_id)
+          .order("order_number", { ascending: false })
+          .limit(200)
+      : Promise.resolve({ data: [] as any[] }),
+    canViewOrders
+      ? supabase
+          .from("orders")
+          .select("district")
+          .eq("business_id", context.user.business_id)
+          .not("district", "is", null)
+      : Promise.resolve({ data: [] as any[] }),
   ]);
 
   const districtSet = new Set<string>();
@@ -3759,7 +3930,7 @@ export async function exportReport(
             p_business_id: context.user.business_id,
             p_customer_id: customerId,
             p_start_date: startDate,
-            p_end_date: endDate || new Date().toISOString().split("T")[0],
+            p_end_date: clampAsOfDateToTodayIST(endDate),
           });
 
           if (periodBal && periodBal.length > 0) {

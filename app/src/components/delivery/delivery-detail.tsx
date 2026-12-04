@@ -471,7 +471,7 @@ export function DeliveryDetail({
                   Delivery Financial Snapshot & Ledger Status
                 </h4>
                 <p className="text-[11px] text-slate-500">
-                  Accounting debit and advance adjustment trigger only upon dispatch confirmation.
+                  Accounting debit and advance adjustment trigger only upon actual delivery completion (DELIVERED).
                 </p>
               </div>
             </div>
@@ -489,7 +489,7 @@ export function DeliveryDetail({
               ) : (
                 <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-100 text-amber-800 border border-amber-200">
                   <Clock className="w-3.5 h-3.5" />
-                  <span>Pending Dispatch (Not Posted to Ledger)</span>
+                  <span>Pending Delivery Completion (Not Posted to Ledger)</span>
                 </span>
               )}
             </div>
