@@ -12,6 +12,7 @@ import {
   Clock,
   ArrowUpRight,
   ArrowDownLeft,
+  ArrowUpDown,
   Wallet,
   ShieldCheck,
   AlertTriangle,
@@ -32,10 +33,43 @@ interface CustomerLedgerProps {
 
 type DatePreset = "all" | "this_month" | "last_month" | "this_fiscal_year" | "last_30_days" | "custom";
 
+const inrCurrencyFormatter = new Intl.NumberFormat("en-IN", {
+  style: "currency",
+  currency: "INR",
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
+const inrNumberFormatter = new Intl.NumberFormat("en-IN", {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
+function formatINR(val: number): string {
+  const num = Number(val || 0);
+  if (!Number.isFinite(num)) return "₹0.00";
+  return inrCurrencyFormatter.format(num);
+}
+
+function formatINNumber(val: number): string {
+  const num = Number(val || 0);
+  if (!Number.isFinite(num)) return "0.00";
+  return inrNumberFormatter.format(num);
+}
+
+function formatLedgerDescription(description: string | null | undefined): string {
+  if (!description) return "—";
+  if (/\[STEP\s*5\.2\s*RECONCILIATION\]/i.test(description) && /undelivered/i.test(description)) {
+    return "Undelivered Quantity Debit Reversal";
+  }
+  return description.replace(/^\[STEP\s*5\.2\s*RECONCILIATION\]\s*/i, "");
+}
+
 export function CustomerLedger({ customer, ledgerEntries, canView }: CustomerLedgerProps) {
   const [isPending, startTransition] = useTransition();
   const [isExporting, setIsExporting] = useState(false);
   const [activePreset, setActivePreset] = useState<DatePreset>("all");
+  const [sortOrder, setSortOrder] = useState<"asc" | "desc">("asc");
   const [startDate, setStartDate] = useState<string>("");
   const [endDate, setEndDate] = useState<string>("");
   const [isStatementModalOpen, setIsStatementModalOpen] = useState(false);
@@ -318,9 +352,10 @@ export function CustomerLedger({ customer, ledgerEntries, canView }: CustomerLed
       };
     });
 
-    // 5. Stable newest-first display (preserves chronologically calculated row balances)
-    const displayEntries = [...entriesWithRunning].reverse();
+    // 5. Display order (default oldest-to-newest while preserving chronologically calculated row balances)
+    const displayEntries = sortOrder === "asc" ? entriesWithRunning : [...entriesWithRunning].reverse();
 
+    const netDebit = Math.round((totalDebit - totalCredit) * 100) / 100;
     const closingBalance = Math.round(running * 100) / 100;
     const closingDue = closingBalance > 0 ? closingBalance : 0;
     const closingAdvance = closingBalance < 0 ? Math.abs(closingBalance) : 0;
@@ -342,11 +377,23 @@ export function CustomerLedger({ customer, ledgerEntries, canView }: CustomerLed
       periodPayments: finalPayments,
       totalDebit,
       totalCredit,
+      netDebit,
       closingBalance: periodStatement ? periodStatement.closingBalance : closingBalance,
       closingDue: periodStatement ? periodStatement.closingDue : closingDue,
       closingAdvance: periodStatement ? periodStatement.closingAdvance : closingAdvance,
     };
-  }, [ledgerEntries, startDate, endDate, periodStatement, customer, baseCobEntry]);
+  }, [
+    ledgerEntries,
+    startDate,
+    endDate,
+    periodStatement,
+    customer,
+    baseCobEntry,
+    sortOrder,
+    permanentOpeningAmount,
+    permanentOpeningType,
+    permanentOpeningDate,
+  ]);
 
   return (
     <div className="space-y-6">
@@ -517,7 +564,7 @@ export function CustomerLedger({ customer, ledgerEntries, canView }: CustomerLed
             </span>
           </div>
           <p className="text-xl font-bold text-amber-950 font-mono">
-            ₹{permanentOpeningAmount.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            {formatINR(permanentOpeningAmount)}
           </p>
           <p className="text-[11px] text-amber-700/80 mt-1 flex items-center gap-1">
             <Clock className="w-3 h-3" />
@@ -532,7 +579,7 @@ export function CustomerLedger({ customer, ledgerEntries, canView }: CustomerLed
             <ArrowUpRight className="w-3.5 h-3.5 text-blue-600" />
           </div>
           <p className="text-xl font-bold text-blue-950 font-mono">
-            ₹{displayData.periodSales.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            {formatINR(displayData.periodSales)}
           </p>
           <p className="text-[11px] text-blue-600/80 mt-1">+ Debits to account</p>
         </div>
@@ -544,7 +591,7 @@ export function CustomerLedger({ customer, ledgerEntries, canView }: CustomerLed
             <ArrowDownLeft className="w-3.5 h-3.5 text-emerald-600" />
           </div>
           <p className="text-xl font-bold text-emerald-950 font-mono">
-            ₹{displayData.periodPayments.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            {formatINR(displayData.periodPayments)}
           </p>
           <p className="text-[11px] text-emerald-600/80 mt-1">− Credits to account</p>
         </div>
@@ -572,7 +619,7 @@ export function CustomerLedger({ customer, ledgerEntries, canView }: CustomerLed
               displayData.closingDue > 0 ? "text-red-700" : "text-gray-500"
             }`}
           >
-            ₹{displayData.closingDue.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            {formatINR(displayData.closingDue)}
           </p>
           <p
             className={`text-[11px] mt-1 ${
@@ -606,7 +653,7 @@ export function CustomerLedger({ customer, ledgerEntries, canView }: CustomerLed
               displayData.closingAdvance > 0 ? "text-teal-700" : "text-gray-500"
             }`}
           >
-            ₹{displayData.closingAdvance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            {formatINR(displayData.closingAdvance)}
           </p>
           <p
             className={`text-[11px] mt-1 ${
@@ -633,13 +680,28 @@ export function CustomerLedger({ customer, ledgerEntries, canView }: CustomerLed
             </p>
           </div>
 
-          <div className="flex items-center gap-4 text-xs font-mono">
-            <span className="text-blue-800 bg-blue-50 px-2 py-1 rounded border border-blue-200">
-              Total Dr: ₹{displayData.totalDebit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+          <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+            <span className="text-blue-800 bg-blue-50 px-2.5 py-1 rounded border border-blue-200">
+              Total DR: {formatINR(displayData.totalDebit)}
             </span>
-            <span className="text-emerald-800 bg-emerald-50 px-2 py-1 rounded border border-emerald-200">
-              Total Cr: ₹{displayData.totalCredit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            <span className="text-emerald-800 bg-emerald-50 px-2.5 py-1 rounded border border-emerald-200">
+              Total CR: {formatINR(displayData.totalCredit)}
             </span>
+            <span
+              className="text-slate-900 bg-slate-100 px-2.5 py-1 rounded border border-slate-300 font-semibold"
+              title="Net Debit = Total DR − Total CR"
+            >
+              Net Debit: {formatINR(displayData.netDebit)}
+            </span>
+            <button
+              type="button"
+              onClick={() => setSortOrder((prev) => (prev === "asc" ? "desc" : "asc"))}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-gray-300 bg-white text-gray-700 hover:bg-gray-100 font-sans font-medium transition-colors"
+              title="Toggle chronological sort direction"
+            >
+              <ArrowUpDown className="w-3 h-3" />
+              <span>{sortOrder === "asc" ? "Oldest First" : "Newest First"}</span>
+            </button>
           </div>
         </div>
 
@@ -674,12 +736,12 @@ export function CustomerLedger({ customer, ledgerEntries, canView }: CustomerLed
                   </td>
                   <td className="px-4 py-3 text-right font-mono text-amber-900">
                     {displayData.openingBalanceType === "RECEIVABLE" && displayData.openingBalance > 0
-                      ? displayData.openingBalance.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+                      ? formatINNumber(displayData.openingBalance)
                       : "—"}
                   </td>
                   <td className="px-4 py-3 text-right font-mono text-amber-900">
                     {displayData.openingBalanceType === "PAYABLE" && displayData.openingBalance > 0
-                      ? displayData.openingBalance.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+                      ? formatINNumber(displayData.openingBalance)
                       : "—"}
                   </td>
                   <td className="px-4 py-3 text-right font-mono font-bold">
@@ -692,7 +754,7 @@ export function CustomerLedger({ customer, ledgerEntries, canView }: CustomerLed
                           : "text-gray-700"
                       }
                     >
-                      ₹{displayData.openingBalance.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      {formatINR(displayData.openingBalance)}
                       <span className="text-[10px] ml-1 font-normal uppercase">
                         {displayData.openingBalanceType === "RECEIVABLE" ? "Dr" : "Cr"}
                       </span>
@@ -734,7 +796,9 @@ export function CustomerLedger({ customer, ledgerEntries, canView }: CustomerLed
                         </span>
                       </td>
                       <td className="px-4 py-3 text-xs text-gray-900 max-w-sm" title={entry.description}>
-                        <div className="font-medium text-gray-900 leading-snug">{entry.description}</div>
+                        <div className="font-medium text-gray-900 leading-snug">
+                          {formatLedgerDescription(entry.description)}
+                        </div>
                         {entry.order_number && (
                           <div className="text-[11px] text-gray-500 mt-0.5">
                             Order:{" "}
@@ -750,17 +814,17 @@ export function CustomerLedger({ customer, ledgerEntries, canView }: CustomerLed
                       </td>
                       <td className="px-4 py-3 text-right font-mono text-xs text-blue-900 font-medium">
                         {Number(entry.debit) > 0
-                          ? Number(entry.debit).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+                          ? formatINNumber(Number(entry.debit))
                           : "—"}
                       </td>
                       <td className="px-4 py-3 text-right font-mono text-xs text-emerald-900 font-medium">
                         {Number(entry.credit) > 0
-                          ? Number(entry.credit).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+                          ? formatINNumber(Number(entry.credit))
                           : "—"}
                       </td>
                       <td className="px-4 py-3 text-right font-mono text-xs font-semibold">
                         <span className={bal >= 0 ? "text-red-700" : "text-teal-700"}>
-                          {Math.abs(bal).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          {formatINNumber(Math.abs(bal))}
                           <span className="text-[10px] ml-1 font-normal uppercase">
                             {bal >= 0 ? "Dr" : "Cr"}
                           </span>
@@ -818,24 +882,32 @@ export function CustomerLedger({ customer, ledgerEntries, canView }: CustomerLed
             <tfoot className="bg-gray-100/80 border-t-2 border-gray-300 font-semibold text-xs text-gray-900">
               <tr>
                 <td colSpan={3} className="px-4 py-3 text-gray-700">
-                  CLOSING RECONCILIATION SUMMARY
-                  {endDate && ` (As of ${format(new Date(endDate), "MMM d, yyyy")})`}
+                  <div>
+                    CLOSING RECONCILIATION SUMMARY
+                    {endDate && ` (As of ${format(new Date(endDate), "MMM d, yyyy")})`}
+                  </div>
+                  <div className="text-[11px] font-normal text-gray-600 mt-0.5">
+                    Net Debit (Total DR − Total CR):{" "}
+                    <span className="font-mono font-semibold text-gray-900">
+                      {formatINR(displayData.netDebit)}
+                    </span>
+                  </div>
                 </td>
                 <td className="px-4 py-3 text-right font-mono text-blue-900">
-                  ₹{displayData.totalDebit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  {formatINR(displayData.totalDebit)}
                 </td>
                 <td className="px-4 py-3 text-right font-mono text-emerald-900">
-                  ₹{displayData.totalCredit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  {formatINR(displayData.totalCredit)}
                 </td>
                 <td className="px-4 py-3 text-right font-mono font-bold">
                   {displayData.closingDue > 0 ? (
                     <span className="text-red-700">
-                      ₹{displayData.closingDue.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}{" "}
+                      {formatINR(displayData.closingDue)}{" "}
                       <span className="text-[10px] uppercase font-normal">(Receivable)</span>
                     </span>
                   ) : displayData.closingAdvance > 0 ? (
                     <span className="text-teal-700">
-                      ₹{displayData.closingAdvance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}{" "}
+                      {formatINR(displayData.closingAdvance)}{" "}
                       <span className="text-[10px] uppercase font-normal">(Advance)</span>
                     </span>
                   ) : (
