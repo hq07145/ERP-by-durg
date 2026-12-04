@@ -3956,6 +3956,7 @@ export async function exportReport(
             .select("initial_amount, initial_balance_type, initial_as_on_date, amount, balance_type, as_on_date")
             .eq("business_id", context.user.business_id)
             .eq("customer_id", customerId)
+            .is("deleted_at", null)
             .order("as_on_date", { ascending: false })
             .limit(1)
             .maybeSingle();
@@ -3997,6 +3998,7 @@ export async function exportReport(
           .select("initial_amount, initial_balance_type, initial_as_on_date, amount, balance_type, as_on_date")
           .eq("business_id", context.user.business_id)
           .eq("customer_id", customerId)
+          .is("deleted_at", null)
           .order("as_on_date", { ascending: false })
           .limit(1)
           .maybeSingle();

@@ -9,6 +9,7 @@ import {
   setCustomerOpeningBalance,
   getCustomerOpeningBalance,
   getCustomerPeriodBalance,
+  previewDeleteCustomerOpeningBalance,
   deleteCustomerOpeningBalance,
 } from "./opening-balance-service";
 import type {
@@ -19,6 +20,7 @@ import type {
   CustomerPeriodBalanceStatement,
   CustomerOpeningBalanceAuditItem,
   CustomerOption,
+  DeleteOpeningBalancePreview,
 } from "@/types/customer-opening-balance";
 
 export interface OpeningBalanceActionResult<T = any> {
@@ -56,6 +58,7 @@ export async function getAllCustomerOpeningBalancesAction(): Promise<CustomerOpe
       creator:users!created_by(id, name, email)
     `)
     .eq("business_id", context.user.business_id)
+    .is("deleted_at", null)
     .order("as_on_date", { ascending: false })
     .order("created_at", { ascending: false });
 
@@ -108,7 +111,8 @@ export async function getActiveCustomersForOpeningBalanceAction(): Promise<Custo
     supabase
       .from("customer_opening_balances")
       .select("customer_id")
-      .eq("business_id", context.user.business_id),
+      .eq("business_id", context.user.business_id)
+      .is("deleted_at", null),
   ]);
 
   const existingSet = new Set((existingBalances || []).map((b: any) => b.customer_id));
@@ -244,23 +248,51 @@ export async function getCustomerOpeningBalanceAction(
 }
 
 /**
- * Server Action: Delete a customer opening balance for a specific date.
- * Requires `customers.edit` permission or Admin/Super Admin.
+ * Server Action: Preview customer & business before/after balances prior to opening balance soft deletion.
+ * Requires `customers.delete` permission.
  */
-export async function deleteCustomerOpeningBalanceAction(
-  customerId: string,
-  asOnDate: string
-): Promise<OpeningBalanceActionResult<void>> {
+export async function previewDeleteOpeningBalanceAction(
+  openingBalanceId: string
+): Promise<OpeningBalanceActionResult<DeleteOpeningBalancePreview>> {
   const context = await getAuthContext();
   if (!context) redirect("/login?error=account_unavailable");
 
-  const canEdit =
-    hasPermission({ permissions: context.permissions }, "customers.edit") ||
-    context.roleKey === "admin" ||
-    context.roleKey === "super_admin";
+  const canDelete = hasPermission({ permissions: context.permissions }, "customers.delete");
+  if (!canDelete) {
+    return { success: false, error: "Forbidden: You do not have customers.delete permission to remove opening balances." };
+  }
 
-  if (!canEdit) {
-    return { success: false, error: "Forbidden: You do not have permission to delete opening balances." };
+  const supabase = await createServerSupabaseClient();
+  if (!supabase) {
+    return { success: false, error: "Database service unavailable." };
+  }
+
+  return previewDeleteCustomerOpeningBalance(supabase, context.user.business_id, openingBalanceId);
+}
+
+/**
+ * Server Action: Audited soft-delete of a customer opening balance record.
+ * Requires `customers.delete` permission. Preserves history and recalculates ledger, dashboard, and due reports.
+ */
+export async function deleteCustomerOpeningBalanceAction(
+  openingBalanceId: string,
+  reason: string
+): Promise<
+  OpeningBalanceActionResult<{
+    opening_balance_id: string;
+    customer_id: string;
+    before_balance: number;
+    after_balance: number;
+    history_id: string;
+    ledger_entry_id: string | null;
+  }>
+> {
+  const context = await getAuthContext();
+  if (!context) redirect("/login?error=account_unavailable");
+
+  const canDelete = hasPermission({ permissions: context.permissions }, "customers.delete");
+  if (!canDelete) {
+    return { success: false, error: "Forbidden: You do not have customers.delete permission to delete opening balances." };
   }
 
   const supabase = await createServerSupabaseClient();
@@ -271,14 +303,18 @@ export async function deleteCustomerOpeningBalanceAction(
   const res = await deleteCustomerOpeningBalance(
     supabase,
     context.user.business_id,
-    customerId,
-    asOnDate
+    openingBalanceId,
+    reason
   );
 
-  if (res.success) {
+  if (res.success && res.data?.customer_id) {
     revalidatePath("/customer-opening-balances");
     revalidatePath("/customers");
-    revalidatePath(`/customers/${customerId}`);
+    revalidatePath(`/customers/${res.data.customer_id}`);
+    revalidatePath("/dashboard");
+    revalidatePath("/reports/customer-due");
+    revalidatePath("/reports/sales");
+    revalidatePath("/payments");
   }
 
   return res;
@@ -414,6 +450,7 @@ export async function getCustomerOpeningBalanceHistoryAction(
     corrected_by_name: row.corrected_by_name || "Admin",
     corrected_by_email: row.corrected_by_email || null,
     created_at: row.created_at,
+    action_type: row.action_type || "CORRECTION",
   }));
 }
 

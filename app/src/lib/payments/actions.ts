@@ -383,6 +383,7 @@ export async function getCustomerLedger(
         .select("id, amount, balance_type, as_on_date, initial_amount, initial_balance_type, initial_as_on_date, is_corrected, created_at, created_by")
         .eq("business_id", context.user.business_id)
         .eq("customer_id", customerId)
+        .is("deleted_at", null)
         .order("as_on_date", { ascending: false })
         .limit(1)
         .maybeSingle(),

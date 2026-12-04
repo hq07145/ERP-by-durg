@@ -37,10 +37,12 @@ import type {
   CustomerOpeningBalanceAuditItem,
   CustomerOpeningBalanceHistoryItem,
   CustomerOption,
+  DeleteOpeningBalancePreview,
 } from "@/types/customer-opening-balance";
 import {
   setCustomerOpeningBalanceAction,
   correctCustomerOpeningBalanceAction,
+  previewDeleteOpeningBalanceAction,
   deleteCustomerOpeningBalanceAction,
   getAllCustomerOpeningBalancesAction,
   getOpeningBalanceAuditHistoryAction,
@@ -56,7 +58,22 @@ interface Props {
   customers: CustomerOption[];
   initialAuditLogs: CustomerOpeningBalanceAuditItem[];
   initialCorrectionHistory?: CustomerOpeningBalanceHistoryItem[];
+  canDelete?: boolean;
 }
+
+const formatINR = (amount: number): string =>
+  Math.abs(amount || 0).toLocaleString("en-IN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+
+const formatSignedBalanceLabel = (balance: number): string => {
+  const num = Number(balance || 0);
+  if (Math.abs(num) < 0.005) return "₹0.00 (Nil)";
+  return num > 0
+    ? `₹${formatINR(num)} (Receivable Due)`
+    : `₹${formatINR(num)} (Advance Credit)`;
+};
 
 export function CustomerOpeningBalancesClient({
   user,
@@ -65,6 +82,7 @@ export function CustomerOpeningBalancesClient({
   customers,
   initialAuditLogs,
   initialCorrectionHistory = [],
+  canDelete = false,
 }: Props) {
   const [balances, setBalances] = useState<CustomerOpeningBalance[]>(initialBalances);
   const [auditLogs, setAuditLogs] = useState<CustomerOpeningBalanceAuditItem[]>(initialAuditLogs);
@@ -101,8 +119,11 @@ export function CustomerOpeningBalancesClient({
   // Confirmation Modal state for corrections
   const [confirmationOpen, setConfirmationOpen] = useState(false);
 
-  // Delete modal state
+  // Delete modal state (with authoritative before/after preview & mandatory reason)
   const [deleteTarget, setDeleteTarget] = useState<CustomerOpeningBalance | null>(null);
+  const [deletePreview, setDeletePreview] = useState<DeleteOpeningBalancePreview | null>(null);
+  const [isLoadingDeletePreview, setIsLoadingDeletePreview] = useState(false);
+  const [deleteReason, setDeleteReason] = useState("");
   const [isDeleting, setIsDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
@@ -491,20 +512,46 @@ export function CustomerOpeningBalancesClient({
     }
   };
 
-  // Confirm Delete
+  // Open Delete modal & load Before/After Balance Preview
+  const handleOpenDelete = async (target: CustomerOpeningBalance) => {
+    setDeleteTarget(target);
+    setDeletePreview(null);
+    setDeleteReason("");
+    setDeleteError(null);
+    setIsLoadingDeletePreview(true);
+    try {
+      const res = await previewDeleteOpeningBalanceAction(target.id);
+      if (!res.success || !res.data) {
+        setDeleteError(res.error || "Unable to compute before/after balance preview.");
+      } else {
+        setDeletePreview(res.data);
+      }
+    } catch (err: any) {
+      setDeleteError(err.message || "Failed to load deletion balance preview.");
+    } finally {
+      setIsLoadingDeletePreview(false);
+    }
+  };
+
+  // Confirm Audited Soft Delete
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return;
+    const cleanReason = deleteReason.trim();
+    if (cleanReason.length < 3) {
+      setDeleteError("Please provide a deletion reason (minimum 3 characters) for the audit trail.");
+      return;
+    }
+
     setIsDeleting(true);
     setDeleteError(null);
     try {
-      const res = await deleteCustomerOpeningBalanceAction(
-        deleteTarget.customer_id,
-        deleteTarget.as_on_date
-      );
+      const res = await deleteCustomerOpeningBalanceAction(deleteTarget.id, cleanReason);
       if (!res.success) {
         setDeleteError(res.error || "Failed to delete opening balance record.");
       } else {
         setDeleteTarget(null);
+        setDeletePreview(null);
+        setDeleteReason("");
         handleRefresh();
       }
     } catch (err: any) {
@@ -878,13 +925,15 @@ export function CustomerOpeningBalancesClient({
                           <span className="hidden sm:inline text-xs font-semibold">Correct</span>
                         </button>
 
-                        <button
-                          onClick={() => setDeleteTarget(b)}
-                          className="p-1.5 rounded-lg text-gray-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
-                          title="Delete opening balance"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        {canDelete && (
+                          <button
+                            onClick={() => handleOpenDelete(b)}
+                            className="p-1.5 rounded-lg text-gray-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
+                            title="Soft-delete opening balance (audited)"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -1406,9 +1455,13 @@ export function CustomerOpeningBalancesClient({
                         </span>
                       </div>
                       <div>
-                        <span className="text-[10px] text-teal-700 block font-semibold">CORRECTED</span>
-                        <span className="font-mono font-bold text-gray-900">
-                          ₹{h.new_amount.toLocaleString("en-IN", { minimumFractionDigits: 2 })} ({h.new_balance_type})
+                        <span className={`text-[10px] block font-semibold ${h.action_type === "SOFT_DELETE" ? "text-rose-700" : "text-teal-700"}`}>
+                          {h.action_type === "SOFT_DELETE" ? "SOFT DELETED" : "CORRECTED"}
+                        </span>
+                        <span className={`font-mono font-bold ${h.action_type === "SOFT_DELETE" ? "text-rose-800" : "text-gray-900"}`}>
+                          {h.action_type === "SOFT_DELETE"
+                            ? "Removed (₹0.00 active)"
+                            : `₹${h.new_amount.toLocaleString("en-IN", { minimumFractionDigits: 2 })} (${h.new_balance_type})`}
                         </span>
                       </div>
                     </div>
@@ -1466,42 +1519,146 @@ export function CustomerOpeningBalancesClient({
       )}
 
       {/* ==================================================================== */}
-      {/* MODAL: DELETE CONFIRMATION */}
+      {/* MODAL: AUDITED SOFT-DELETE WITH BEFORE/AFTER BALANCE PREVIEW */}
       {/* ==================================================================== */}
       {deleteTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs animate-in fade-in duration-200">
-          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-gray-200 p-6 space-y-4">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-rose-100 text-rose-800 flex items-center justify-center font-bold">
-                <AlertTriangle className="w-5 h-5 text-rose-600" />
+          <div className="bg-white rounded-2xl max-w-lg w-full shadow-2xl border border-gray-200 p-6 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-rose-100 text-rose-800 flex items-center justify-center font-bold shrink-0">
+                  <AlertTriangle className="w-5 h-5 text-rose-600" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-gray-900">Remove Opening Balance (Audited Soft Delete)</h3>
+                  <p className="text-xs text-gray-500">
+                    Preserves audit &amp; correction history while atomically recalculating ledger, dashboard, and due reports.
+                  </p>
+                </div>
               </div>
-              <div>
-                <h3 className="text-base font-bold text-gray-900">Delete Opening Balance</h3>
-                <p className="text-xs text-gray-500">This action will remove the opening cutoff position.</p>
-              </div>
+              <button
+                onClick={() => {
+                  if (!isDeleting) {
+                    setDeleteTarget(null);
+                    setDeletePreview(null);
+                  }
+                }}
+                className="text-gray-400 hover:text-gray-600 p-1 rounded-lg"
+                disabled={isDeleting}
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
 
-            <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-900 space-y-1">
-              <p>
-                Customer: <strong>{deleteTarget.customer_name}</strong>
-              </p>
-              <p>
-                Amount: <strong>₹{deleteTarget.amount.toLocaleString("en-IN")}</strong> ({deleteTarget.balance_type})
-              </p>
-              <p>
-                As-on Date: <strong>{deleteTarget.as_on_date}</strong>
-              </p>
+            {/* Record Metadata */}
+            <div className="p-3.5 bg-gray-50 border border-gray-200 rounded-xl text-xs text-gray-800 space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="text-gray-500">Customer:</span>
+                <strong>{deleteTarget.customer_name}</strong>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-gray-500">Active Opening Balance:</span>
+                <strong className="font-mono">
+                  ₹{formatINR(deleteTarget.amount)} ({deleteTarget.balance_type})
+                </strong>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-gray-500">As-on Date:</span>
+                <strong className="font-mono">{deleteTarget.as_on_date}</strong>
+              </div>
+              {deletePreview && (deletePreview.history_count > 0 || deletePreview.is_corrected) && (
+                <div className="pt-1.5 mt-1.5 border-t border-gray-200 text-[11px] text-amber-800 flex items-center gap-1.5">
+                  <History className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    {deletePreview.history_count} prior history record(s) linked — original record &amp; history will remain preserved.
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* Before / After Balance Preview */}
+            {isLoadingDeletePreview ? (
+              <div className="p-4 rounded-xl border border-gray-200 bg-gray-50/70 flex items-center justify-center gap-2 text-xs text-gray-600">
+                <RefreshCw className="w-4 h-4 animate-spin text-teal-600" />
+                <span>Calculating before &amp; after balance impact...</span>
+              </div>
+            ) : deletePreview ? (
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                  Balance Impact Preview (Before → After)
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className="p-3 rounded-lg bg-white border border-gray-200">
+                    <span className="text-[10px] font-semibold uppercase text-gray-500 block">
+                      Before Customer Balance
+                    </span>
+                    <span className="text-sm font-bold font-mono text-gray-900 mt-0.5 block">
+                      {formatSignedBalanceLabel(deletePreview.before_balance)}
+                    </span>
+                  </div>
+                  <div className="p-3 rounded-lg bg-white border border-teal-300 ring-1 ring-teal-100">
+                    <span className="text-[10px] font-semibold uppercase text-teal-700 block">
+                      After Customer Balance
+                    </span>
+                    <span className="text-sm font-bold font-mono text-teal-900 mt-0.5 block">
+                      {formatSignedBalanceLabel(deletePreview.after_balance)}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="text-[11px] text-slate-700 space-y-1 pt-1 border-t border-slate-200">
+                  <div className="flex items-center justify-between">
+                    <span>Net Customer Impact:</span>
+                    <span className="font-mono font-semibold">
+                      {deletePreview.net_change >= 0 ? "+" : "−"}₹{formatINR(deletePreview.net_change)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span>Dashboard &amp; Due Total:</span>
+                    <span className="font-mono">
+                      ₹{formatINR(deletePreview.business_before_due)} →{" "}
+                      <strong className="text-slate-900">₹{formatINR(deletePreview.business_after_due)}</strong>
+                    </span>
+                  </div>
+                  {deletePreview.correction_offset_required && (
+                    <div className="p-2 mt-1.5 rounded bg-amber-50 border border-amber-200 text-amber-900">
+                      Prior correction offset ({deletePreview.correction_offset_type}{" "}
+                      <strong>₹{formatINR(deletePreview.correction_offset_amount)}</strong>) will be posted to the ledger to preserve historical entries.
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : null}
+
+            {/* Mandatory Deletion Reason */}
+            <div className="space-y-1.5">
+              <label className="block text-xs font-semibold text-gray-700">
+                Audit Reason for Deletion <span className="text-rose-600">*</span>
+              </label>
+              <textarea
+                rows={2}
+                value={deleteReason}
+                onChange={(e) => setDeleteReason(e.target.value)}
+                disabled={isDeleting}
+                placeholder="e.g., Duplicate opening entry or incorrect legacy cutoff..."
+                className="w-full px-3 py-2 rounded-xl border border-gray-300 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/30 focus:border-rose-500"
+              />
+              <p className="text-[11px] text-gray-400">Minimum 3 characters. Recorded permanently in audit logs.</p>
             </div>
 
             {deleteError && (
-              <div className="p-3 rounded-lg bg-rose-100 text-rose-800 text-xs">
+              <div className="p-3 rounded-lg bg-rose-100 text-rose-800 text-xs font-medium">
                 {deleteError}
               </div>
             )}
 
             <div className="flex items-center justify-end gap-2.5 pt-2">
               <button
-                onClick={() => setDeleteTarget(null)}
+                onClick={() => {
+                  setDeleteTarget(null);
+                  setDeletePreview(null);
+                }}
                 disabled={isDeleting}
                 className="px-4 py-2 rounded-xl border border-gray-200 text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50"
               >
@@ -1509,18 +1666,18 @@ export function CustomerOpeningBalancesClient({
               </button>
               <button
                 onClick={handleConfirmDelete}
-                disabled={isDeleting}
+                disabled={isDeleting || isLoadingDeletePreview || !deletePreview || deleteReason.trim().length < 3}
                 className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm disabled:opacity-50"
               >
                 {isDeleting ? (
                   <>
                     <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    Deleting...
+                    Soft Deleting...
                   </>
                 ) : (
                   <>
                     <Trash2 className="w-3.5 h-3.5" />
-                    Confirm Delete
+                    Confirm Soft Delete
                   </>
                 )}
               </button>
@@ -1601,6 +1758,12 @@ export function CustomerOpeningBalancesClient({
                         {log.new_data.amount != null && (
                           <div>
                             Amount: <strong>₹{Number(log.new_data.amount).toLocaleString("en-IN")}</strong> ({log.new_data.balance_type})
+                          </div>
+                        )}
+                        {log.old_data?.before_balance != null && log.new_data.after_balance != null && (
+                          <div>
+                            Balance Impact: <strong>₹{Number(log.old_data.before_balance).toLocaleString("en-IN", { minimumFractionDigits: 2 })}</strong> →{" "}
+                            <strong>₹{Number(log.new_data.after_balance).toLocaleString("en-IN", { minimumFractionDigits: 2 })}</strong>
                           </div>
                         )}
                         {log.new_data.as_on_date && <div>As-on Date: {log.new_data.as_on_date}</div>}

@@ -32,6 +32,8 @@ export default async function CustomerOpeningBalancesPage() {
     getCustomerOpeningBalanceHistoryAction(),
   ]);
 
+  const canDelete = hasPermission({ permissions: context.permissions }, "customers.delete");
+
   return (
     <CustomerOpeningBalancesClient
       user={context.user}
@@ -40,6 +42,7 @@ export default async function CustomerOpeningBalancesPage() {
       customers={customers}
       initialAuditLogs={initialAuditLogs}
       initialCorrectionHistory={initialCorrectionHistory}
+      canDelete={canDelete}
     />
   );
 }
