@@ -1,6 +1,8 @@
 "use client";
 
 import { useState, useTransition, useMemo } from "react";
+import { useRouter } from "next/navigation";
+import Link from "next/link";
 import { format } from "date-fns";
 import {
   Calendar,
@@ -17,6 +19,9 @@ import {
   ShieldCheck,
   AlertTriangle,
   Truck,
+  Plus,
+  CheckCircle2,
+  BookOpen,
 } from "lucide-react";
 import type { CustomerLedgerEntryWithDetails, CustomerSummary } from "@/types/payment";
 import { LEDGER_ENTRY_TYPE_COLORS, LEDGER_ENTRY_TYPE_LABELS } from "@/types/payment";
@@ -24,11 +29,19 @@ import { getCustomerPeriodBalanceStatement } from "@/lib/payments/actions";
 import { exportReport } from "@/lib/reports/actions";
 import { triggerDownload } from "@/lib/reports/export-client";
 import { CustomerStatementModal, type StatementExportFormat } from "./customer-statement-modal";
+import { LedgerAdjustmentModal } from "@/components/ledger-adjustments/ledger-adjustment-modal";
+import { ReverseAdjustmentModal } from "@/components/ledger-adjustments/reverse-adjustment-modal";
+import { exportAdjustmentVoucherPdfAction } from "@/lib/ledger-adjustments/actions";
+import type {
+  PostLedgerAdjustmentResult,
+  ReverseLedgerAdjustmentResult,
+} from "@/types/ledger-adjustments";
 
 interface CustomerLedgerProps {
   customer: CustomerSummary;
   ledgerEntries: CustomerLedgerEntryWithDetails[];
   canView: boolean;
+  isSuperAdmin?: boolean;
 }
 
 type DatePreset = "all" | "this_month" | "last_month" | "this_fiscal_year" | "last_30_days" | "custom";
@@ -65,9 +78,38 @@ function formatLedgerDescription(description: string | null | undefined): string
   return description.replace(/^\[STEP\s*5\.2\s*RECONCILIATION\]\s*/i, "");
 }
 
-export function CustomerLedger({ customer, ledgerEntries, canView }: CustomerLedgerProps) {
+export function CustomerLedger({ customer, ledgerEntries, canView, isSuperAdmin = false }: CustomerLedgerProps) {
+  const router = useRouter();
   const [isPending, startTransition] = useTransition();
   const [isExporting, setIsExporting] = useState(false);
+  const [isAdjustmentModalOpen, setIsAdjustmentModalOpen] = useState(false);
+  const [reversalTarget, setReversalTarget] = useState<{
+    id: string;
+    voucher_number: string;
+    customer_name: string;
+    adjustment_type: "CREDIT" | "DEBIT";
+    amount: number;
+    adjustment_date: string;
+    narration?: string | null;
+  } | null>(null);
+  const [adjustmentBanner, setAdjustmentBanner] = useState<string | null>(null);
+  const [downloadingAdjId, setDownloadingAdjId] = useState<string | null>(null);
+
+  const handleDownloadVoucherPdf = async (adjustmentId: string) => {
+    setDownloadingAdjId(adjustmentId);
+    try {
+      const res = await exportAdjustmentVoucherPdfAction(adjustmentId);
+      if (!res.ok) {
+        alert(res.message);
+        return;
+      }
+      triggerDownload(res.data.content, res.data.contentType, res.data.filename);
+    } catch {
+      alert("Failed to download adjustment voucher PDF.");
+    } finally {
+      setDownloadingAdjId(null);
+    }
+  };
   const [activePreset, setActivePreset] = useState<DatePreset>("all");
   const [sortOrder, setSortOrder] = useState<"asc" | "desc">("asc");
   const [startDate, setStartDate] = useState<string>("");
@@ -508,7 +550,30 @@ export function CustomerLedger({ customer, ledgerEntries, canView }: CustomerLed
           </form>
 
           {/* Statement Export Dropdown */}
-          <div className="flex items-center gap-1.5 border-t lg:border-t-0 pt-3 lg:pt-0">
+          <div className="flex flex-wrap items-center gap-1.5 border-t lg:border-t-0 pt-3 lg:pt-0">
+            {isSuperAdmin && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAdjustmentBanner(null);
+                    setIsAdjustmentModalOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 bg-slate-900 text-white rounded-lg text-xs font-semibold hover:bg-slate-800 transition-colors shadow-xs"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Add Adjustment
+                </button>
+                <Link
+                  href={`/ledger-adjustments?customerId=${customer.customer_id}`}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-slate-100 text-slate-700 border border-slate-200 rounded-lg text-xs font-medium hover:bg-slate-200 transition-colors mr-1"
+                  title="Open Super Admin Adjustment Register"
+                >
+                  <BookOpen className="w-3.5 h-3.5" />
+                  Register
+                </Link>
+              </>
+            )}
             <span className="text-xs text-gray-500 font-medium">Export:</span>
             <button
               type="button"
@@ -540,6 +605,23 @@ export function CustomerLedger({ customer, ledgerEntries, canView }: CustomerLed
           </div>
         </div>
       </div>
+
+      {/* Adjustment Success Banner */}
+      {adjustmentBanner && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-900 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>{adjustmentBanner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setAdjustmentBanner(null)}
+            className="text-emerald-700 hover:text-emerald-900 font-semibold"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Accounting Reconciled Period Cards (Requirement 1 & 2 & 3) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
@@ -787,18 +869,54 @@ export function CustomerLedger({ customer, ledgerEntries, canView }: CustomerLed
                         {format(new Date(entry.entry_date), "MMM d, yyyy")}
                       </td>
                       <td className="px-4 py-3">
-                        <span
-                          className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold ${
-                            LEDGER_ENTRY_TYPE_COLORS[entry.entry_type] || "bg-gray-100 text-gray-800"
-                          }`}
-                        >
-                          {LEDGER_ENTRY_TYPE_LABELS[entry.entry_type] || entry.entry_type}
-                        </span>
+                        {entry.entry_type === "ADJUSTMENT" && entry.adjustment_voucher_number ? (
+                          entry.adjustment_is_reversal ? (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-rose-100 text-rose-800 border border-rose-200">
+                              Reversal
+                            </span>
+                          ) : entry.adjustment_type === "CREDIT" ? (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                              Credit Adjustment / Discount
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-orange-100 text-orange-800 border border-orange-200">
+                              Debit Adjustment
+                            </span>
+                          )
+                        ) : (
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold ${
+                              LEDGER_ENTRY_TYPE_COLORS[entry.entry_type] || "bg-gray-100 text-gray-800"
+                            }`}
+                          >
+                            {LEDGER_ENTRY_TYPE_LABELS[entry.entry_type] || entry.entry_type}
+                          </span>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-xs text-gray-900 max-w-sm" title={entry.description}>
                         <div className="font-medium text-gray-900 leading-snug">
-                          {formatLedgerDescription(entry.description)}
+                          {entry.adjustment_narration || formatLedgerDescription(entry.description)}
                         </div>
+                        {entry.adjustment_voucher_number && (
+                          <div className="text-[11px] text-gray-500 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            {entry.adjustment_posted_by_name && (
+                              <span>Posted by {entry.adjustment_posted_by_name}</span>
+                            )}
+                            {entry.adjustment_reference_number && (
+                              <span className="font-mono">Ref: {entry.adjustment_reference_number}</span>
+                            )}
+                            {entry.reverses_voucher_number && (
+                              <span className="text-rose-700 font-mono">
+                                Reverses {entry.reverses_voucher_number}
+                              </span>
+                            )}
+                            {entry.reversed_by_voucher_number && (
+                              <span className="text-rose-700 font-mono">
+                                Reversed by {entry.reversed_by_voucher_number}
+                              </span>
+                            )}
+                          </div>
+                        )}
                         {entry.order_number && (
                           <div className="text-[11px] text-gray-500 mt-0.5">
                             Order:{" "}
@@ -862,6 +980,51 @@ export function CustomerLedger({ customer, ledgerEntries, canView }: CustomerLed
                           >
                             LEGACY-INV
                           </span>
+                        ) : entry.entry_type === "ADJUSTMENT" && entry.adjustment_voucher_number ? (
+                          <div className="flex flex-col items-start gap-1">
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-slate-100 text-slate-800 border border-slate-300">
+                              {entry.adjustment_voucher_number}
+                            </span>
+                            {isSuperAdmin && entry.adjustment_id && (
+                              <div className="inline-flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={downloadingAdjId === entry.adjustment_id}
+                                  onClick={() => handleDownloadVoucherPdf(entry.adjustment_id!)}
+                                  className="inline-flex items-center gap-0.5 text-[10px] font-sans font-semibold text-slate-600 hover:text-slate-900 hover:underline disabled:opacity-50"
+                                  title="Download printable voucher PDF"
+                                >
+                                  <FileText className="w-3 h-3" />
+                                  PDF
+                                </button>
+                                {!entry.adjustment_is_reversal &&
+                                  entry.adjustment_status === "POSTED" && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setReversalTarget({
+                                          id: entry.adjustment_id!,
+                                          voucher_number: entry.adjustment_voucher_number!,
+                                          customer_name: customer.customer_name,
+                                          adjustment_type:
+                                            entry.adjustment_type === "DEBIT" ? "DEBIT" : "CREDIT",
+                                          amount: Math.max(
+                                            Number(entry.debit || 0),
+                                            Number(entry.credit || 0)
+                                          ),
+                                          adjustment_date: String(entry.entry_date).split("T")[0],
+                                          narration: entry.adjustment_narration || entry.description,
+                                        })
+                                      }
+                                      className="inline-flex items-center gap-0.5 text-[10px] font-sans font-semibold text-rose-700 hover:text-rose-900 hover:underline"
+                                    >
+                                      <RotateCcw className="w-3 h-3" />
+                                      Reverse
+                                    </button>
+                                  )}
+                              </div>
+                            )}
+                          </div>
                         ) : entry.entry_type === "ADJUSTMENT" ? (
                           <span
                             className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-medium bg-blue-50 text-blue-800 border border-blue-200"
@@ -933,6 +1096,53 @@ export function CustomerLedger({ customer, ledgerEntries, canView }: CustomerLed
         currentFilterStartDate={startDate || undefined}
         currentFilterEndDate={endDate || undefined}
       />
+      {isSuperAdmin && (
+        <>
+          <LedgerAdjustmentModal
+            isOpen={isAdjustmentModalOpen}
+            onClose={() => setIsAdjustmentModalOpen(false)}
+            presetCustomer={{
+              id: customer.customer_id,
+              name: customer.customer_name,
+              company_name: customer.customer_company,
+              current_balance:
+                displayData.closingDue > 0
+                  ? displayData.closingDue
+                  : displayData.closingAdvance > 0
+                  ? -displayData.closingAdvance
+                  : 0,
+            }}
+            onSuccess={(res: PostLedgerAdjustmentResult) => {
+              const verb = res.already_posted ? "already posted" : "posted successfully";
+              setAdjustmentBanner(
+                `Voucher ${res.voucher_number} (${
+                  res.adjustment_type === "CREDIT"
+                    ? "Credit Adjustment / Discount"
+                    : "Debit Adjustment"
+                } of ${formatINR(res.amount)}) ${verb}. Updated balance: ${formatINR(
+                  Math.abs(res.balance_after)
+                )} ${res.balance_after > 0 ? "Dr" : res.balance_after < 0 ? "Cr" : "(Settled)"}.`
+              );
+              router.refresh();
+            }}
+          />
+          <ReverseAdjustmentModal
+            isOpen={Boolean(reversalTarget)}
+            onClose={() => setReversalTarget(null)}
+            adjustment={reversalTarget}
+            onSuccess={(res: ReverseLedgerAdjustmentResult) => {
+              setAdjustmentBanner(
+                `Reversal ${res.reversal_voucher_number} posted for ${res.original_voucher_number} (${formatINR(
+                  res.amount
+                )}). Updated balance: ${formatINR(Math.abs(res.balance_after))} ${
+                  res.balance_after > 0 ? "Dr" : res.balance_after < 0 ? "Cr" : "(Settled)"
+                }.`
+              );
+              router.refresh();
+            }}
+          />
+        </>
+      )}
     </div>
   );
 }

@@ -290,6 +290,16 @@ export function WorkspaceNavClient({
             icon: CreditCard,
             visible: permissions.canViewPayments,
           },
+          ...(isSuperAdmin
+            ? [
+                {
+                  name: "Ledger Adjustments",
+                  href: "/ledger-adjustments",
+                  icon: FileSpreadsheet,
+                  visible: true,
+                },
+              ]
+            : []),
           {
             name: "Expenses",
             href: "/expenses",

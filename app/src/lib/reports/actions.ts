@@ -4030,14 +4030,38 @@ export async function exportReport(
         .order("created_at", { ascending: true })
         .order("id", { ascending: true });
 
+      // Enrich Super Admin adjustment entries with voucher details without modifying existing joins
+      const adjIds = Array.from(
+        new Set((cEntries ?? []).map((e: any) => e.adjustment_id).filter(Boolean))
+      );
+      const adjMap = new Map<string, any>();
+      if (adjIds.length > 0 && context.roleKey === "super_admin") {
+        const { data: adjRows } = await supabase
+          .from("customer_ledger_adjustments")
+          .select("id, voucher_number, adjustment_type, is_reversal, narration, status")
+          .eq("business_id", context.user.business_id)
+          .in("id", adjIds);
+        for (const row of adjRows ?? []) {
+          adjMap.set(row.id, row);
+        }
+      }
+
       for (const e of cEntries ?? []) {
         const d = Number(e.debit) || 0;
         const c = Number(e.credit) || 0;
+        const adjInfo = (e as any).adjustment_id ? adjMap.get((e as any).adjustment_id) : null;
         const deliveryNum = (e as any).deliveries?.delivery_number || (e.description?.match(/Delivery\s+([A-Za-z0-9-]+)/i)?.[1]) || null;
         const orderNum = (e as any).orders?.order_number || (e.description?.match(/Inv\s+([A-Za-z0-9-]+)/i)?.[1]) || null;
         const paymentNum = (e as any).payments?.payment_number || null;
 
-        const vchNo = deliveryNum || orderNum || paymentNum || (e.description && !e.description.startsWith("To Sales") && !e.description.startsWith("By Payment") ? e.description : "—");
+        const vchNo =
+          adjInfo?.voucher_number ||
+          deliveryNum ||
+          orderNum ||
+          paymentNum ||
+          (e.description && !e.description.startsWith("To Sales") && !e.description.startsWith("By Payment")
+            ? e.description
+            : "—");
         const vchType =
           e.entry_type === "INVOICE"
             ? (deliveryNum ? "Delivery" : "Sales")
@@ -4047,6 +4071,12 @@ export async function exportReport(
             ? "Credit Note"
             : e.entry_type === "DEBIT_NOTE"
             ? "Debit Note"
+            : adjInfo
+            ? (adjInfo.is_reversal
+                ? "Reversal"
+                : adjInfo.adjustment_type === "CREDIT"
+                ? "Credit Adjustment"
+                : "Debit Adjustment")
             : "Journal";
 
         let amountDue: number | null = null;
@@ -4060,11 +4090,11 @@ export async function exportReport(
           } else {
             amountDue = d;
           }
-        } else if (e.entry_type === "DEBIT_NOTE") {
+        } else if (e.entry_type === "DEBIT_NOTE" || (e.entry_type === "ADJUSTMENT" && d > 0)) {
           amountDue = d;
         }
 
-        let particulars = e.description || "—";
+        let particulars = adjInfo?.narration || e.description || "—";
         if (e.entry_type === "INVOICE") {
           if (deliveryNum && orderNum) {
             particulars = `Delivery ${deliveryNum} (Inv ${orderNum})`;
