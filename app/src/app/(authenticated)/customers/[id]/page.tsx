@@ -695,6 +695,7 @@ export default async function CustomerProfilePage({
           }
           ledgerEntries={ledgerEntries}
           canView={true}
+          isSuperAdmin={context.roleKey === "super_admin"}
         />
       </div>
 

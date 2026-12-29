@@ -53,6 +53,7 @@ export interface CustomerLedgerEntry {
   order_id: string | null;
   delivery_id?: string | null;
   payment_id: string | null;
+  adjustment_id?: string | null;
   entry_type: LedgerEntryType;
   description: string;
   debit: string | number;
@@ -68,6 +69,15 @@ export interface CustomerLedgerEntryWithDetails extends CustomerLedgerEntry {
   order_number: string | null;
   payment_number: string | null;
   delivery_number?: string | null;
+  adjustment_voucher_number?: string | null;
+  adjustment_type?: "CREDIT" | "DEBIT" | null;
+  adjustment_status?: "POSTED" | "REVERSED" | null;
+  adjustment_is_reversal?: boolean | null;
+  adjustment_narration?: string | null;
+  adjustment_reference_number?: string | null;
+  adjustment_posted_by_name?: string | null;
+  reverses_voucher_number?: string | null;
+  reversed_by_voucher_number?: string | null;
 }
 
 export interface CustomerSummary {

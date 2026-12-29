@@ -1,10 +1,8 @@
 import { redirect } from "next/navigation";
 import { cache } from "react";
-import { cookies } from "next/headers";
 import type { AppRole, AppUser } from "@/types/business";
 import { hasPermission } from "@/lib/permissions/authorization";
 import { createServerSupabaseClient } from "@/lib/supabase/server";
-import { createAdminSupabaseClient } from "@/lib/supabase/admin";
 
 export type AuthContext = {
   authUserId: string;
@@ -19,24 +17,15 @@ export function normalizeRoleKey(name: string): string {
   return name.trim().toLowerCase().replace(/[\s-]+/g, "_");
 }
 
-interface CachedContext {
-  context: AuthContext;
-  expiresAt: number;
+// Cross-request module-level caching is intentionally disabled so role downgrades
+// and revoked sessions take effect immediately on the next request.
+// React.cache() still deduplicates getAuthContext() within a single render/request.
+export function invalidateAuthCache(_authUserId?: string) {
+  // No-op: no cross-request auth context cache is maintained.
 }
 
-const authCache = new Map<string, CachedContext>();
-const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes cache TTL
-
-export function invalidateAuthCache(authUserId?: string) {
-  if (authUserId) {
-    authCache.delete(authUserId);
-  } else {
-    authCache.clear();
-  }
-}
-
-export function setCachedAuthContext(authUserId: string, context: AuthContext) {
-  authCache.set(authUserId, { context, expiresAt: Date.now() + CACHE_TTL_MS });
+export function setCachedAuthContext(_authUserId: string, _context: AuthContext) {
+  // No-op: never cache unverified or cross-request auth contexts.
 }
 
 export function extractUserIdFromCookie(raw: string): { userId: string; exp: number } | null {
@@ -94,156 +83,68 @@ export function getRawAuthCookie(allCookies: { name: string; value: string }[]):
 
 export async function fetchAuthContextForUser(
   authUserId: string,
-  fallbackSupabase?: any
+  supabaseClient?: any
 ): Promise<AuthContext | null> {
-  const admin = createAdminSupabaseClient() || fallbackSupabase;
-  if (!admin) return null;
+  // Always resolve the caller's own auth context through the zero-parameter,
+  // auth.uid()-anchored SECURITY DEFINER RPC using the authenticated client.
+  // Never bypass RLS with a service-role client or trust unverified cookies.
+  const client = supabaseClient;
+  if (!client || !authUserId) return null;
 
-  const { data: unified, error: uError } = await admin
-    .from("users")
-    .select(`
-      id, business_id, auth_user_id, name, email, phone, status, created_at, updated_at,
-      business:businesses(id, status, name, legal_name),
-      user_roles(
-        role:roles(
-          id, business_id, name, description, created_at, updated_at,
-          role_permissions(
-            permission:permissions(module, action)
-          )
-        )
-      ),
-      user_permissions(
-        allowed,
-        permission:permissions(module, action)
-      )
-    `)
-    .eq("auth_user_id", authUserId)
-    .maybeSingle();
+  const { data, error } = await client.rpc("get_my_auth_context");
+  if (error || !data || typeof data !== "object") return null;
 
-  if (uError || !unified) return null;
-
-  const profile: AppUser = {
-    id: unified.id,
-    business_id: unified.business_id,
-    auth_user_id: unified.auth_user_id,
-    name: unified.name,
-    email: unified.email,
-    phone: unified.phone,
-    status: unified.status,
-    created_at: unified.created_at,
-    updated_at: unified.updated_at,
+  const payload = data as {
+    authUserId?: string;
+    user?: AppUser | null;
+    role?: AppRole | null;
+    roleKey?: string | null;
+    permissions?: unknown;
+    businessName?: string;
   };
 
-  const business = Array.isArray(unified.business) ? unified.business[0] : unified.business;
-  if (profile.status !== "ACTIVE" || business?.status !== "ACTIVE") {
+  // Defensive validation: ensure RPC result strictly matches the GoTrue-verified subject
+  if (
+    payload.authUserId !== authUserId ||
+    !payload.user ||
+    payload.user.auth_user_id !== authUserId ||
+    payload.user.status !== "ACTIVE" ||
+    !payload.role ||
+    !payload.role.id ||
+    !payload.role.name ||
+    payload.role.business_id !== payload.user.business_id
+  ) {
     return null;
   }
 
-  const userRoleRecord = Array.isArray(unified.user_roles) ? unified.user_roles[0] : unified.user_roles;
-  const rawRole = userRoleRecord?.role;
-  const roleData = (Array.isArray(rawRole) ? rawRole[0] : rawRole) as {
-    id: string;
-    business_id: string;
-    name: string;
-    description: string | null;
-    created_at: string;
-    updated_at: string;
-    role_permissions?: { permission: { module: string; action: string } | { module: string; action: string }[] | null }[];
-  } | null | undefined;
+  const permissions = Array.isArray(payload.permissions)
+    ? Array.from(
+        new Set(
+          payload.permissions.filter((p): p is string => typeof p === "string" && p.length > 0)
+        )
+      )
+    : [];
 
-  const role = roleData
-    ? ({
-        id: roleData.id,
-        business_id: roleData.business_id,
-        name: roleData.name,
-        description: roleData.description,
-        created_at: roleData.created_at,
-        updated_at: roleData.updated_at,
-      } as AppRole)
-    : null;
-
-  if (!role) return null;
-
-  let permissions: string[] = [];
-  const rolePermissions = roleData?.role_permissions ?? [];
-  for (const rp of rolePermissions) {
-    const perm = rp.permission;
-    if (perm && typeof perm === "object" && !Array.isArray(perm)) {
-      permissions.push(`${perm.module}.${perm.action}`);
-    } else if (Array.isArray(perm) && perm[0]) {
-      permissions.push(`${perm[0].module}.${perm[0].action}`);
-    }
-  }
-
-  for (const entry of unified.user_permissions ?? []) {
-    const perm = Array.isArray(entry.permission) ? entry.permission[0] : entry.permission;
-    if (!perm) continue;
-    const key = `${perm.module}.${perm.action}`;
-    permissions = permissions.filter((p) => p !== key);
-    if (entry.allowed) permissions.push(key);
-  }
-
-  const businessName = business?.legal_name || business?.name || "SANKALP IRRIGATION";
-
-  const result: AuthContext = {
+  return {
     authUserId,
-    user: profile,
-    role,
-    roleKey: role ? normalizeRoleKey(role.name) : null,
-    permissions: [...new Set(permissions)],
-    businessName,
+    user: payload.user,
+    role: payload.role,
+    roleKey: payload.roleKey ? normalizeRoleKey(payload.roleKey) : normalizeRoleKey(payload.role.name),
+    permissions,
+    businessName: payload.businessName || "SANKALP IRRIGATION",
   };
-
-  return result;
 }
 
 export const getAuthContext = cache(async function getAuthContext(): Promise<AuthContext | null> {
-  const now = Date.now();
-
-  // 1. Fast Path: inspect incoming session cookie directly (0.01ms, zero remote network calls)
-  try {
-    const cookieStore = await cookies();
-    const allCookies = cookieStore.getAll();
-    const rawCookie = getRawAuthCookie(allCookies);
-    if (rawCookie) {
-      const cookieUser = extractUserIdFromCookie(rawCookie);
-      if (cookieUser && cookieUser.exp * 1000 > now) {
-        const cached = authCache.get(cookieUser.userId);
-        if (cached && cached.expiresAt > now) {
-          return cached.context;
-        }
-
-        // Cache miss: resolve user context from DB directly without Supabase GoTrue network roundtrip
-        const supabase = await createServerSupabaseClient();
-        const context = await fetchAuthContextForUser(cookieUser.userId, supabase);
-        if (context) {
-          authCache.set(cookieUser.userId, { context, expiresAt: now + CACHE_TTL_MS });
-          return context;
-        }
-      }
-    }
-  } catch {
-    // Fall back to standard flow if cookie reading encounters unexpected state
-  }
-
-  // 2. Fallback Path: standard Supabase Auth user check
+  // Always verify the incoming session cryptographically via Supabase Auth (GoTrue).
+  // Never trust an unverified Base64-decoded JWT payload.sub from cookies.
   const supabase = await createServerSupabaseClient();
   if (!supabase) return null;
 
   const { data: authData, error: authError } = await supabase.auth.getUser();
-  if (authError || !authData.user) return null;
+  if (authError || !authData?.user?.id) return null;
 
-  const userId = authData.user.id;
-  const cached = authCache.get(userId);
-  if (cached && cached.expiresAt > now) {
-    return cached.context;
-  }
-
-  const context = await fetchAuthContextForUser(userId, supabase);
-  if (context) {
-    authCache.set(userId, { context, expiresAt: now + CACHE_TTL_MS });
-  }
-  return context;
+  return await fetchAuthContextForUser(authData.user.id, supabase);
 });
 
 export async function requireAuthContext(): Promise<AuthContext> {
